@@ -227,7 +227,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v65';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v66';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4955,6 +4955,31 @@ footer p { margin: 0 0 6px; }
   // BeamNG maps (levels) -> RoR terrains. Step 1-2: terrain shape and ground textures.
   // ===========================================================================
   /** Uncompressed 32-bit DDS (exact values, e.g. for terrain blend maps). */
+  // RGBA PNG (zlib stream = 2-byte header + raw deflate + Adler-32)
+  async function encodePNG(w, h, rgba) {
+    const rowLen = w * 4 + 1, raw = new Uint8Array(rowLen * h);
+    for (let y = 0; y < h; y++) { raw[y * rowLen] = 0; raw.set(rgba.subarray(y * w * 4, (y + 1) * w * 4), y * rowLen + 1); }
+    let a = 1, b = 0;
+    for (let i = 0; i < raw.length; i++) { a = (a + raw[i]) % 65521; b = (b + a) % 65521; }
+    const def = await deflateRaw(raw);
+    const z = new Uint8Array(def.length + 6);
+    z[0] = 0x78; z[1] = 0x9c; z.set(def, 2);
+    new DataView(z.buffer).setUint32(z.length - 4, ((b << 16) | a) >>> 0);
+    const chunk = (type, data) => {
+      const c = new Uint8Array(12 + data.length), dv = new DataView(c.buffer);
+      dv.setUint32(0, data.length);
+      for (let i = 0; i < 4; i++) c[4 + i] = type.charCodeAt(i);
+      c.set(data, 8);
+      dv.setUint32(8 + data.length, crc32(c.subarray(4, 8 + data.length)) >>> 0);
+      return c;
+    };
+    const ihdr = new Uint8Array(13), hv = new DataView(ihdr.buffer);
+    hv.setUint32(0, w); hv.setUint32(4, h); ihdr[8] = 8; ihdr[9] = 6;
+    const parts = [new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', z), chunk('IEND', new Uint8Array(0))];
+    const out = new Uint8Array(parts.reduce((n, x) => n + x.length, 0));
+    let o = 0; for (const x of parts) { out.set(x, o); o += x.length; }
+    return out;
+  }
   function rawDDS(w, h, rgba) {
     const out = new Uint8Array(128 + w * h * 4), dv = new DataView(out.buffer);
     dv.setUint32(0, 0x20534444, true); dv.setUint32(4, 124, true); dv.setUint32(8, 0x1 | 0x2 | 0x4 | 0x1000 | 0x8, true);
@@ -5098,7 +5123,7 @@ footer p { margin: 0 0 6px; }
           for (let i = 0; i < pat.rgba.length; i += 4) {
             const f = (0.3 * pat.rgba[i] + 0.59 * pat.rgba[i + 1] + 0.11 * pat.rgba[i + 2]) / pl;
             for (let c = 0; c < 3; c++) out.rgba[i + c] = Math.max(0, Math.min(255, Math.round(target[c] * f)));
-            out.rgba[i + 3] = 255;
+            out.rgba[i + 3] = 24; // alpha = specular: matte ground
           }
           files.push({ path: name, data: encodeDDS(out), binary: true });
           layers.push({ mi, mat: matNames[mi], tex: name, size: Math.max(0.5, size), colour: target.map(Math.round) });
@@ -5163,25 +5188,25 @@ footer p { margin: 0 0 6px; }
         s2[r * B + c] = a / 9;
       }
     }
-    // sequential blending weights, packed 4 layers per RGBA image
+    // sequential blending weights, packed 3 layers per image (R, G, B; alpha stays opaque)
     const blendImgs = [];
     const nBlend = layers.length - 1;
-    for (let k = 0; k < Math.ceil(nBlend / 4); k++) blendImgs.push(new Uint8Array(B * B * 4));
+    for (let k = 0; k < Math.ceil(nBlend / 3); k++) blendImgs.push(new Uint8Array(B * B * 4).fill(255));
     for (let i = 0; i < B * B; i++) {
       let above = 0;
       for (let L = layers.length - 1; L >= 1; L--) {
         const w = share[L][i];
         const b = above >= 0.999 ? 0 : Math.min(1, w / (1 - above));
         above += w;
-        const img = blendImgs[Math.floor((L - 1) / 4)];
-        img[i * 4 + ((L - 1) % 4)] = Math.round(b * 255);
+        const img = blendImgs[Math.floor((L - 1) / 3)];
+        img[i * 4 + ((L - 1) % 3)] = Math.round(b * 255);
       }
     }
     const pageLines = [`${base}.raw`, String(layers.length), '; worldSize, diffusespecular, normalheight, blendmap, blendmapmode, alpha'];
-    blendImgs.forEach((img, k) => files.push({ path: `${base}-blend${k}.dds`, data: rawDDS(B, B, img), binary: true }));
+    for (let k = 0; k < blendImgs.length; k++) files.push({ path: `${base}-blend${k}.png`, data: await encodePNG(B, B, blendImgs[k]), binary: true });
     layers.forEach((l, i) => {
       if (i === 0) pageLines.push(`${l.size}, ${l.tex}, ${base}-flat_n.dds`);
-      else pageLines.push(`${l.size}, ${l.tex}, ${base}-flat_n.dds, ${base}-blend${Math.floor((i - 1) / 4)}.dds, ${'RGBA'[(i - 1) % 4]}, 1`);
+      else pageLines.push(`${l.size}, ${l.tex}, ${base}-flat_n.dds, ${base}-blend${Math.floor((i - 1) / 3)}.png, ${'RGB'[(i - 1) % 3]}, 1`);
     });
     // ---- spawn point ----
     const spawns = items.filter((o) => o.class === 'SpawnSphere' && Array.isArray(o.position));
@@ -5203,8 +5228,8 @@ footer p { margin: 0 0 6px; }
       'PagesX=0', 'PagesZ=0', `PageFileFormat=${base}-page-0-0.otc`,
       `WorldSizeX=${W}`, `WorldSizeZ=${W}`, `WorldSizeY=${maxH}`, `PageSize=${M}`,
       `Heightmap.0.0.raw.size=${M}`, 'Heightmap.0.0.raw.bpp=2',
-      `LayerBlendMapSize=${B}`, 'disableCaching=0', 'minBatchSize=33', 'maxBatchSize=65',
-      'LightmapEnabled=0', 'NormalMappingEnabled=0', 'SpecularMappingEnabled=0', 'ParallaxMappingEnabled=0',
+      `LayerBlendMapSize=${B}`, 'disableCaching=1', 'minBatchSize=33', 'maxBatchSize=65',
+      'LightmapEnabled=0', 'NormalMappingEnabled=1', 'SpecularMappingEnabled=1', 'ParallaxMappingEnabled=0',
       'GlobalColourMapEnabled=0', 'ReceiveDynamicShadowsDepth=0', 'CompositeMapSize=2048', 'CompositeMapDistance=3000',
       'SkirtSize=30', 'LightMapSize=1024', 'CastsDynamicShadows=0', 'MaxPixelError=3', '',
     ].join('\n') });
@@ -5219,7 +5244,7 @@ footer p { margin: 0 0 6px; }
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
