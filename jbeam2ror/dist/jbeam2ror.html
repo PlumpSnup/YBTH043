@@ -209,7 +209,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v62';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v63';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -1706,7 +1706,7 @@ footer p { margin: 0 0 6px; }
       const parkTorque = num(p.parkingTorque, 0);
       const braked = p.enableBrakes === false ? 0 : (brakeTorque > 0 || p.brakeTorque === undefined) ? (parkTorque > 0 && X !== 'Y' ? 1 : 4) : 0;
       wheels.push({
-        name: w.name, n1, n2, snode, arm: String(arm), radius, width: num(p.tireWidth, 0.2), rays, mass, spring, damp,
+        name: w.name, n1, n2, snode, arm: String(arm), radius, width: num(p.tireWidth, 0.2), rays, mass, spring, damp, frictionCoef: num(p.frictionCoef, 1),
         braked, propulsed: driven.has(w.name) && X !== 'X' ? 1 : 0, brakeTorque, parkTorque,
         center: v3.mid(nodes.get(n1).pos, nodes.get(n2).pos),
         groups: [w.cols.group, w.cols.hubGroup, p.group].flatMap((g) => (Array.isArray(g) ? g : [g])).filter((g) => typeof g === 'string' && g),
@@ -2217,11 +2217,25 @@ footer p { margin: 0 0 6px; }
     if (wheels.length) {
       L.push('; radius, width, rays, node1, node2, snode, braked, propulsed, arm, mass, spring, damping, face material, band material');
       L.push(SAFE_DEFAULTS);
-      if (X === 'I' || X === 'J') L.push(`set_node_defaults -1, ${X === 'I' ? 1.3 : 1.6}, -1, -1`); // tyre grip (node friction) for the test builds
+      // Tyre grip: RoR multiplies the ground's friction by the tread nodes' friction. BeamNG's
+      // tyre model gives road tyres more grip than RoR's default 1.0, sport and race tyres more
+      // still (a powerful car slid around on 1.0): by tyre type, times the tyre's own factor.
+      const tyreName = (w) => { const side = String(w.name || '').charAt(0).toUpperCase(); const k = Object.keys(pcParts).find((key) => new RegExp(`^tire_${side}(_|$)`, 'i').test(key) && pcParts[key]); return k ? String(pcParts[k]) : ''; };
+      const gripOf = (w) => {
+        if (X === 'I' || X === 'J') return X === 'I' ? 1.3 : 1.6;
+        const n = tyreName(w).toLowerCase();
+        const kind = /race|slick|semi|track|drag/.test(n) ? 1.45 : /sport|perf/.test(n) ? 1.3 : /offroad|mud|allterrain|snow|winter/.test(n) ? 1.0 : 1.1;
+        const own = num(w.frictionCoef, 1);
+        return Math.max(0.6, Math.min(1.8, kind * (own > 0.3 && own < 2 ? own : 1)));
+      };
       L.push('wheels');
+      let lastGrip = null;
       for (const w of wheels) {
+        const g = +gripOf(w).toFixed(2);
+        if (g !== lastGrip) { L.push(`set_node_defaults -1, ${g}, -1, -1`); lastGrip = g; }
         L.push(`${fmt(w.radius, 4)}, ${fmt(w.width, 4)}, ${w.rays}, ${N(w.n1)}, ${N(w.n2)}, ${N(w.snode)}, ${w.braked}, ${w.propulsed}, ${N(w.arm)}, ${fmt(w.mass, 2)}, ${fmt(w.spring)}, ${fmt(w.damp, 2)}, tracks/wheelface, tracks/wheelband1 ;${w.name}`);
       }
+      L.push('set_node_defaults -1, 1, -1, -1');
       L.push('');
       L.push('brakes');
       L.push(`${fmt(maxBrake > 0 ? maxBrake : 2000)}, ${fmt(maxPark > 0 ? maxPark : (maxBrake > 0 ? maxBrake : 2000))}`);
