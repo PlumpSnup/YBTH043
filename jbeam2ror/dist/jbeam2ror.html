@@ -227,7 +227,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v69';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v71';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5009,6 +5009,87 @@ footer p { margin: 0 0 6px; }
    * entries: zip entries ({path, read()}). Returns {files, report}.
    */
   /**
+   * Collision triangles RoR can use. RoR's triangle collision is one-sided (a point up to 10 cm
+   * behind the front face is pushed out through it), while BeamNG doesn't mind which way faces
+   * point. Connected pieces are made consistent across shared edges; closed pieces then face
+   * outwards (positive volume); open sheets (a bridge deck, a wall panel) become a thin slab:
+   * a reversed copy `slab` behind, so they are solid from both sides.
+   */
+  function orientCollision(g, slab) {
+    const P = g.pos;
+    const idx = [];
+    for (const sb of g.subs) for (const v of sb.idx) idx.push(v);
+    const nF = Math.floor(idx.length / 3);
+    // weld positions
+    const weld = new Map(), wid = new Int32Array(P.length / 3);
+    for (let v = 0; v < P.length / 3; v++) {
+      const k = `${Math.round(P[v * 3] * 1e4)},${Math.round(P[v * 3 + 1] * 1e4)},${Math.round(P[v * 3 + 2] * 1e4)}`;
+      if (!weld.has(k)) weld.set(k, weld.size);
+      wid[v] = weld.get(k);
+    }
+    const F = [];
+    for (let f = 0; f < nF; f++) {
+      const t = [idx[f * 3], idx[f * 3 + 1], idx[f * 3 + 2]];
+      if (wid[t[0]] === wid[t[1]] || wid[t[1]] === wid[t[2]] || wid[t[0]] === wid[t[2]]) continue; // degenerate
+      F.push(t);
+    }
+    const edges = new Map();
+    F.forEach((t, f) => { for (let e = 0; e < 3; e++) { const a = wid[t[e]], b = wid[t[(e + 1) % 3]]; const k = a < b ? `${a},${b}` : `${b},${a}`; if (!edges.has(k)) edges.set(k, []); edges.get(k).push(f); } });
+    const dirOf = (t, a, b) => { for (let e = 0; e < 3; e++) if (wid[t[e]] === a && wid[t[(e + 1) % 3]] === b) return 1; return -1; };
+    const comp = new Int32Array(F.length).fill(-1), flip = new Uint8Array(F.length);
+    const comps = [];
+    for (let s0 = 0; s0 < F.length; s0++) {
+      if (comp[s0] >= 0) continue;
+      const cid = comps.length, list = [s0];
+      comp[s0] = cid;
+      for (let q = 0; q < list.length; q++) {
+        const f = list[q];
+        const t = flip[f] ? [F[f][0], F[f][2], F[f][1]] : F[f];
+        for (let e = 0; e < 3; e++) {
+          const a = wid[t[e]], b = wid[t[(e + 1) % 3]];
+          const nb = edges.get(a < b ? `${a},${b}` : `${b},${a}`);
+          if (nb.length !== 2) continue; // open or non-manifold edge
+          const g2 = nb[0] === f ? nb[1] : nb[0];
+          if (comp[g2] >= 0) continue;
+          comp[g2] = cid;
+          // the neighbour must run the shared edge the other way (b -> a)
+          if (dirOf(F[g2], b, a) !== 1) flip[g2] = 1;
+          list.push(g2);
+        }
+      }
+      comps.push(list);
+    }
+    const outP = Array.from(P), outIdx = [];
+    const V = (v) => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]];
+    for (const list of comps) {
+      let vol = 0, open = 0, total = 0;
+      for (const f of list) {
+        const t = flip[f] ? [F[f][0], F[f][2], F[f][1]] : F[f];
+        const [a, b, c] = t.map(V);
+        vol += a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        for (let e = 0; e < 3; e++) { const x = wid[t[e]], y = wid[t[(e + 1) % 3]]; total++; if (edges.get(x < y ? `${x},${y}` : `${y},${x}`).length !== 2) open++; }
+      }
+      const closed = open <= total * 0.02;
+      const sign = closed ? (vol >= 0 ? 0 : 1) : 0;
+      for (const f of list) {
+        let t = flip[f] ^ sign ? [F[f][0], F[f][2], F[f][1]] : F[f];
+        outIdx.push(t[0], t[1], t[2]);
+        if (!closed && slab > 0) {
+          // reversed copy behind the face
+          const [a, b, c] = t.map(V);
+          const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+          const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+          const l = Math.hypot(n[0], n[1], n[2]) || 1;
+          const base = outP.length / 3;
+          for (const p of [a, c, b]) outP.push(p[0] - n[0] / l * slab, p[1] - n[1] / l * slab, p[2] - n[2] / l * slab);
+          outIdx.push(base, base + 1, base + 2);
+        }
+      }
+    }
+    const nV = outP.length / 3;
+    return { pos: Float64Array.from(outP), nrm: new Float64Array(nV * 3), uv: new Float64Array(nV * 2), subs: [{ material: g.subs[0] ? g.subs[0].material : 'none', idx: outIdx }] };
+  }
+  /**
    * Split triangles (one material) until each spans at most maxLen in local x and y (z is up):
    * the longest edge, measured across the ground, is halved.
    */
@@ -5026,12 +5107,14 @@ footer p { margin: 0 0 6px; }
       return n;
     };
     const d2 = (a, b) => (P[a * 3] - P[b * 3]) ** 2 + (P[a * 3 + 1] - P[b * 3 + 1]) ** 2;
-    let guard = 0;
     while (stack.length) {
       const t = stack.pop();
       const xs = t.map((v) => P[v * 3]), ys = t.map((v) => P[v * 3 + 1]);
-      const ext = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-      if (ext <= maxLen || ++guard > 2e6) { out.push(t[0], t[1], t[2]); continue; }
+      const ex = Math.max(...xs) - Math.min(...xs), ey = Math.max(...ys) - Math.min(...ys);
+      // only worth cutting when the box across the ground is much bigger than the triangle
+      // itself (long slivers, steep faces); a big flat face fills its box anyway
+      const area = Math.abs((xs[1] - xs[0]) * (ys[2] - ys[0]) - (xs[2] - xs[0]) * (ys[1] - ys[0])) / 2;
+      if (Math.max(ex, ey) <= maxLen || ex * ey <= 3 * area + maxLen * maxLen || out.length > 3e7) { out.push(t[0], t[1], t[2]); continue; }
       const e = [d2(t[0], t[1]), d2(t[1], t[2]), d2(t[2], t[0])];
       const k = e.indexOf(Math.max(...e));
       const a = t[k], b = t[(k + 1) % 3], c = t[(k + 2) % 3], m = midpoint(a, b);
@@ -5369,10 +5452,11 @@ footer p { margin: 0 0 6px; }
       // one mesh (+ collision mesh) per shape file
       const shapes = new Map();
       let nTris = 0;
-      const shapeFor = async (shapeName, wantCol) => {
-        const k = shapeName.toLowerCase();
+      const shapeFor = async (shapeName, wantVisCol) => {
+        const k = shapeName.toLowerCase() + (wantVisCol ? '|vis' : '');
         if (shapes.has(k)) return shapes.get(k);
         const rec = { mesh: null, col: null, id: `${base}-o${shapes.size}` };
+        rec.key = k;
         shapes.set(k, rec);
         const dae = byPath.get(shapeName.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()) || byName.get(shapeName.split('/').pop().toLowerCase());
         if (!dae || !/\.dae$/i.test(dae.path)) { notes.push(`Object model ${shapeName.split('/').pop()}: not in the zip as .dae; left out.`); return rec; }
@@ -5396,9 +5480,14 @@ footer p { margin: 0 0 6px; }
         const vg = await merge(geo(chosen), objMaterial);
         if (vg) {
           rec.mesh = `${rec.id}.mesh`;
+          let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+          for (let i = 0; i < vg.pos.length; i++) { lo[i % 3] = Math.min(lo[i % 3], vg.pos[i]); hi[i % 3] = Math.max(hi[i % 3], vg.pos[i]); }
+          rec.size = [0, 1, 2].map((k) => hi[k] - lo[k]);
           files.push({ path: rec.mesh, data: writeOgreMesh(vg.pos, vg.nrm, vg.uv, vg.subs), binary: true });
         }
-        const cg = await merge(geo(col.length ? col : chosen), async () => hiddenMat);
+        // BeamNG collides with the Colmesh parts, or with the visible mesh when the object says
+        // "Visible Mesh" (or the model has no Colmesh)
+        const cg = await merge(geo(col.length && !wantVisCol ? col : chosen), async () => hiddenMat);
         if (cg) {
           rec.col = `${rec.id}-col.mesh`;
           rec.cg = cg; // written at the end, once the largest scale it is placed at is known
@@ -5419,7 +5508,7 @@ footer p { margin: 0 0 6px; }
         const X = p[0] - pos[0], Y = p[2] - pos[2], Z = W - (p[1] - pos[1]);
         // placed outside the map (leftovers, catch floors far away): left out
         if (!(X > -200 && X < W + 200 && Z > -200 && Z < W + 200)) { outside++; continue; }
-        const rec = await shapeFor(o.shapeName);
+        const rec = await shapeFor(o.shapeName, /visible/i.test(String(o.collisionType || '')));
         // isRenderEnabled is false on objects BeamNG draws all the same (1690 of 1706 in one map):
         // not a visibility switch, so every object with a model is shown
         const visible = !!rec.mesh;
@@ -5443,36 +5532,64 @@ footer p { margin: 0 0 6px; }
       // placed object's entries are counted the way RoR does; too costly ones keep no collision.
       for (const rec of shapes.values()) {
         if (!rec.cg || !rec.maxScale) continue;
-        rec.sp = splitTrisXY(rec.cg, 12 / Math.max(1e-3, rec.maxScale));
+        rec.sp = splitTrisXY(orientCollision(rec.cg, 0.2 / Math.max(1e-3, rec.maxScale)), 12 / Math.max(1e-3, rec.maxScale));
         rec.colTris = rec.sp.subs[0].idx.length / 3;
         rec.cg = null;
       }
-      const PER_OBJECT = 2e6, TOTAL = 25e6;
-      for (const it of insts) {
-        if (!it.collide) continue;
-        const sp = it.rec.sp;
-        if (!sp) { it.collide = false; continue; }
-        const T = mul(it.Q, Pm); // RoR applies Q and then its own -90 degree pitch (= Pm)
-        const nV = sp.pos.length / 3, wx = new Float64Array(nV), wz = new Float64Array(nV);
+      const PER_OBJECT = 3e6, TOTAL = 25e6;
+      // ground height in RoR coordinates
+      const groundAt = (X, Z) => {
+        const x = Math.max(0, Math.min(N - 1, Math.round(X / sq))), y = Math.max(0, Math.min(N - 1, Math.round((W - Z) / sq)));
+        return hAt(x, y) / 65535 * maxH;
+      };
+      const worldOf = (it) => {
+        const sp = it.rec.sp, T = mul(it.Q, Pm); // RoR applies Q and then its own -90 degree pitch (= Pm)
+        const nV = sp.pos.length / 3, w = new Float64Array(nV * 3);
         for (let v = 0; v < nV; v++) {
           const x = sp.pos[v * 3] * it.sc[0], y = sp.pos[v * 3 + 1] * it.sc[1], z = sp.pos[v * 3 + 2] * it.sc[2];
-          wx[v] = T[0][0] * x + T[0][1] * y + T[0][2] * z + it.pos[0];
-          wz[v] = T[2][0] * x + T[2][1] * y + T[2][2] * z + it.pos[2];
+          for (let k = 0; k < 3; k++) w[v * 3 + k] = T[k][0] * x + T[k][1] * y + T[k][2] * z + it.pos[k];
         }
-        const idx = sp.subs[0].idx;
+        return w;
+      };
+      // collision more than 2 m under the ground (walls modelled kilometres deep) or 80 m above it
+      // (out of any car's reach) is dropped
+      for (const rec of shapes.values()) {
+        if (!rec.sp) continue;
+        const idx = rec.sp.subs[0].idx, keep = new Uint8Array(idx.length / 3);
+        for (const it of insts) {
+          if (it.rec !== rec || !it.collide) continue;
+          const w = worldOf(it);
+          for (let t = 0; t < keep.length; t++) {
+            if (keep[t]) continue;
+            const a = idx[t * 3], b = idx[t * 3 + 1], c = idx[t * 3 + 2];
+            const top = Math.max(w[a * 3 + 1], w[b * 3 + 1], w[c * 3 + 1]), bottom = Math.min(w[a * 3 + 1], w[b * 3 + 1], w[c * 3 + 1]);
+            const gs = [groundAt(w[a * 3], w[a * 3 + 2]), groundAt(w[b * 3], w[b * 3 + 2]), groundAt(w[c * 3], w[c * 3 + 2]),
+              groundAt((w[a * 3] + w[b * 3] + w[c * 3]) / 3, (w[a * 3 + 2] + w[b * 3 + 2] + w[c * 3 + 2]) / 3)];
+            if (top > Math.min(...gs) - 2 && bottom < Math.max(...gs) + 80) keep[t] = 1;
+          }
+        }
+        const kept = [];
+        for (let t = 0; t < keep.length; t++) if (keep[t]) kept.push(idx[t * 3], idx[t * 3 + 1], idx[t * 3 + 2]);
+        rec.sp.subs[0].idx = kept;
+        rec.colTris = kept.length / 3;
+      }
+      for (const it of insts) {
+        if (!it.collide) continue;
+        if (!it.rec.sp || !it.rec.colTris) { it.collide = false; continue; }
+        const w = worldOf(it), idx = it.rec.sp.subs[0].idx;
         const cell = (v) => Math.max(0, Math.ceil(v / 2));
         let n = 0;
         for (let i = 0; i < idx.length && n <= PER_OBJECT; i += 3) {
-          const a = idx[i], b2 = idx[i + 1], c = idx[i + 2];
-          const x0 = cell(Math.min(wx[a], wx[b2], wx[c]) - 0.1), x1 = cell(Math.max(wx[a], wx[b2], wx[c]) + 0.1);
-          const z0 = cell(Math.min(wz[a], wz[b2], wz[c]) - 0.1), z1 = cell(Math.max(wz[a], wz[b2], wz[c]) + 0.1);
+          const a = idx[i] * 3, b2 = idx[i + 1] * 3, c = idx[i + 2] * 3;
+          const x0 = cell(Math.min(w[a], w[b2], w[c]) - 0.1), x1 = cell(Math.max(w[a], w[b2], w[c]) + 0.1);
+          const z0 = cell(Math.min(w[a + 2], w[b2 + 2], w[c + 2]) - 0.1), z1 = cell(Math.max(w[a + 2], w[b2 + 2], w[c + 2]) + 0.1);
           n += (x1 - x0 + 1) * (z1 - z0 + 1);
         }
         it.cells = n;
       }
       let gridEntries = 0;
       for (const it of insts.filter((x) => x.collide).sort((x, y) => x.cells - y.cells)) {
-        if (it.cells > PER_OBJECT || gridEntries + it.cells > TOTAL) { it.collide = false; noCol++; continue; }
+        if (it.cells > PER_OBJECT || gridEntries + it.cells > TOTAL) { if (opts._debug) opts._debug(it.rec.id, it.cells, it.rec.colTris); it.collide = false; noCol++; continue; }
         gridEntries += it.cells;
         nTris += it.rec.colTris;
         it.rec.colUsed = true;
@@ -5490,6 +5607,8 @@ footer p { margin: 0 0 6px; }
           oname = `${rec.id}-${odefs.size}`;
           odefs.set(okey, oname);
           const L = [it.visible ? rec.mesh : 'none', sc.map((v) => +v.toFixed(4)).join(', ')];
+          // big objects (walls, grandstands, bridges) threw long shadows over the tracks
+          if (rec.size && Math.max(...rec.size.map((v, k) => v * Math.abs(sc[k]))) > 15) L.push('nocast');
           if (it.collide) L.push('beginmesh', `mesh ${rec.col}`, 'stdfriction concrete', 'endmesh');
           L.push('end', '');
           files.push({ path: `${oname}.odef`, data: L.join('\n') });
@@ -5516,7 +5635,7 @@ footer p { margin: 0 0 6px; }
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _orientCollision: orientCollision, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
