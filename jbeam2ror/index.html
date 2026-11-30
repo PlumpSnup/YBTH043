@@ -562,7 +562,12 @@ footer p { margin: 0 0 6px; }
           await saveFile(name, bytes, note, null);
           btn.textContent = /cancel/i.test(note.textContent) ? `Part ${k + 1} (cancelled, click again)` : `Part ${k + 1} ✓`;
           if (/cancel/i.test(note.textContent)) btn.disabled = false;
-          if (note.textContent && !/^Saved/.test(note.textContent)) msg.textContent = `Part ${k + 1}: ${note.textContent}`;
+          if (/too many/i.test(note.textContent)) {
+            // the download service allows only so many saves in a row: wait and click again
+            btn.disabled = false;
+            btn.textContent = `Part ${k + 1}: wait a minute, then click again`;
+            msg.textContent = 'Claude\'s download service allows only a few downloads in a row. Wait about a minute, then click the remaining parts.';
+          } else if (note.textContent && !/^Saved/.test(note.textContent)) msg.textContent = `Part ${k + 1}: ${note.textContent}`;
         } catch (err) { btn.disabled = false; btn.textContent = `Part ${k + 1} (failed, click again)`; msg.textContent = `Part ${k + 1} failed: ${err && err.message ? err.message : err}`; }
       });
       list.appendChild(btn);
@@ -578,7 +583,9 @@ footer p { margin: 0 0 6px; }
         catch (e) {
           if (e && e.code === 'declined') { msg.textContent = 'Download cancelled.'; return; }
           // e.g. too big for the download service: fall back to a plain browser download
-          msg.textContent = `The download service said: ${(e && (e.message || e.code)) || e}. Saving through the browser instead…`;
+          const why = (e && (e.message || e.code)) || String(e);
+          if (/too many/i.test(why)) { msg.textContent = `The download service said: ${why}`; return; }
+          msg.textContent = `The download service said: ${why}. Saving through the browser instead…`;
           plainDownload(filename, bytes);
         }
         return;
