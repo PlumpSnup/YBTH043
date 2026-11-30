@@ -209,7 +209,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v60';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v61';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -3806,6 +3806,8 @@ footer p { margin: 0 0 6px; }
       found = found || matDefs.get(bngName) || matDefs.get(alias);
       const def = found ? found.def : null;
       if (!def) missingMats.add(bngName);
+      const stdGrille = /grille|grill\b|_grill_|mesh_?grid/i.test(bngName) && !def;
+      if (stdGrille) missingMats.delete(bngName); // drawn as a generated mesh grille, not plain grey
       const stages = def && Array.isArray(def.Stages) ? def.Stages.filter(isDict) : [];
       const s0 = stages[0] || {};
       const painted = stages.some((s) => s.instanceDiffuse === true);
@@ -3818,6 +3820,7 @@ footer p { margin: 0 0 6px; }
       let color = Array.isArray(s0.baseColorFactor) ? s0.baseColorFactor.slice(0, 3).map(Number) : Array.isArray(s0.diffuseColor) ? s0.diffuseColor.slice(0, 3).map(Number) : [1, 1, 1];
       // texture from the base game (or another car): plain grey, not white
       if (!tex && (!hasFactor || texMissing)) color = texMissing && hasFactor ? color.map((c) => Math.min(0.55, c * 0.55)) : [0.55, 0.55, 0.57];
+      if (stdGrille) color = [0.06, 0.06, 0.07];
       // a base-game tyre material: tyre black, not grey
       if (!tex && (!def || texMissing) && /tire|tyre/i.test(bngName)) color = [0.07, 0.07, 0.07];
       // Paint: BeamNG lays the paint over the colour texture through a mask (the paint
@@ -3875,12 +3878,18 @@ footer p { margin: 0 0 6px; }
       else if (def && (def.alphaTest || +def.alphaRef > 0)) L2.push(`\t\t\talpha_rejection greater_equal ${Math.max(1, Math.min(255, Math.round(+def.alphaRef || 128)))}`);
       if (tex && !lensCover) {
         L2.push('\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${texName(tex, bake)}`, '\t\t\t\ttex_address_mode wrap', '\t\t\t\tfiltering anisotropic', '\t\t\t\tmax_anisotropy 4', '\t\t\t}');
+      } else if (stdGrille) {
+        // BeamNG's own grille materials are a see-through mesh texture: a generated dark grid
+        // with real holes (alpha test), so the grille isn't a solid panel
+        if (!textures.has('#grille')) textures.set('#grille', { name: 'j2r_grille.dds', gen: 'grille' });
+        L2.push('\t\t\talpha_rejection greater_equal 128', '\t\t\tcull_hardware none');
+        L2.push('\t\t\ttexture_unit', '\t\t\t{', '\t\t\t\ttexture j2r_grille.dds', '\t\t\t\ttex_address_mode wrap', '\t\t\t}');
       }
       L2.push('\t\t}');
       // Shine: a second pass adds RoR's environment reflection (the 'EnvironmentTexture' cube
       // map RoR's own shiny vehicle materials use), strong on chrome, light on paint, scaled
       // per pixel by a mask from BeamNG's metallic / roughness maps where the mod has them.
-      if (opts.shine !== false && !translucent && !lensCover && !lts.length && !/tyre|tire|rubber|glass|window|interior|seat|carpet|decal|gauge|screen/i.test(bngName)) {
+      if (opts.shine !== false && !translucent && !lensCover && !lts.length && !stdGrille && !/tyre|tire|rubber|glass|window|interior|seat|carpet|decal|gauge|screen/i.test(bngName)) {
         const mapOf = (r) => { if (typeof r !== 'string' || !r || /null\.dds$/i.test(r)) return null; const e = findTexture(lib, r, found && found.file); return e && /\.(dds|png)$/i.test(e.path) ? e : null; };
         const chromeName = /chrome|chrom|polish|bright_?metal/i.test(bngName);
         const maps = { metal: mapOf(s0.metallicMap), rough: mapOf(s0.roughnessMap), spec: s0.pixelSpecular || s0.specularMap ? mapOf(s0.specularMap) : null, paint: paintMask };
@@ -3954,7 +3963,16 @@ footer p { margin: 0 0 6px; }
       // .dae and move it again in the jbeam; applying both put the SUV's plate above the roof)
       const placed = (fb.pos && fb.pos.some((x) => x)) || (fb.rot && fb.rot.some((x) => x));
       let g;
-      const localGeo = () => { if (!item.localCache) item.localCache = geometryOf(dae, Object.assign({}, item, { matrix: m4.id() })); return item.localCache; };
+      // the mesh without its node's move / rotation, but with its scale (e.g. 0.01 for a part
+      // modelled in centimetres, which BeamNG keeps: the ETK F-Series' radiator and gearbox)
+      const localGeo = () => {
+        if (!item.localCache) {
+          const M = item.matrix || m4.id();
+          const sc = [0, 1, 2].map((c) => Math.hypot(M[c], M[4 + c], M[8 + c]) || 1);
+          item.localCache = geometryOf(dae, Object.assign({}, item, { matrix: [sc[0], 0, 0, 0, 0, sc[1], 0, 0, 0, 0, sc[2], 0, 0, 0, 0, 1] }));
+        }
+        return item.localCache;
+      };
       if (placed && item.matrix && !m4.isId(item.matrix)) g = localGeo();
       else {
         if (!item.cache) item.cache = geometryOf(dae, item);
@@ -4405,7 +4423,8 @@ footer p { margin: 0 0 6px; }
       for (const lamp of lamps.splice(0)) {
         const xs = lamp.pts.map((q) => q[0]);
         const x0 = Math.min(...xs), x1 = Math.max(...xs), span = x1 - x0;
-        if (span < 0.45 || lamp.pts.length < 6) { lamps.push(lamp); continue; }
+        // a centred brake light (the high third brake light) stays one glow in the middle
+        if (span < 0.45 || lamp.pts.length < 6 || (type === 'b' && Math.abs(lamp.p[0]) < 0.15)) { lamps.push(lamp); continue; }
         const nSeg = Math.min(7, Math.ceil(span / 0.3));
         for (let k = 0; k < nSeg; k++) {
           const lo = x0 + span * k / nSeg, hi = x0 + span * (k + 1) / nSeg;
@@ -4506,9 +4525,21 @@ footer p { margin: 0 0 6px; }
     // BeamNG's BC7 textures show black on RoR's Direct3D 9 renderer: re-encode them as DXT
     let texBytes = 0, converted = 0, k2 = 0;
     const readImage = async (e) => { const b = await e.read(); return /\.png$/i.test(e.path) ? decodePNG(b) : decodeDDSFit(parseDDS(b), 1024); };
-    for (const { entry, name, bake, shine } of textures.values()) {
-      log(`Converting texture ${++k2} of ${textures.size}: ${shine ? name : entry.path.split('/').pop()}…`);
+    for (const { entry, name, bake, shine, gen } of textures.values()) {
+      log(`Converting texture ${++k2} of ${textures.size}: ${shine || gen ? name : entry.path.split('/').pop()}…`);
       await new Promise((res) => setTimeout(res, 0));
+      if (gen === 'grille') {
+        // 256 px, a bar 4 px wide every 16 px (opaque), holes see-through
+        const W = 256, rgba = new Uint8Array(W * W * 4);
+        for (let y = 0; y < W; y++) for (let x = 0; x < W; x++) {
+          const bar = x % 16 < 4 || y % 16 < 4, q = (y * W + x) * 4;
+          rgba[q] = rgba[q + 1] = rgba[q + 2] = bar ? 40 : 10; rgba[q + 3] = bar ? 255 : 0;
+        }
+        const out = encodeDDS({ w: W, h: W, rgba });
+        texBytes += out.length;
+        result.files.push({ path: name, data: out, binary: true });
+        continue;
+      }
       if (shine) {
         try {
           const ckey = `shine|${name}|${['metal', 'rough', 'spec', 'paint'].map((k) => (shine.maps[k] ? shine.maps[k].path : '')).join('|')}|${shine.fac.metal}|${shine.fac.rough}`;
