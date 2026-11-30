@@ -220,7 +220,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v68';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v69';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5413,7 +5413,9 @@ footer p { margin: 0 0 6px; }
         // placed outside the map (leftovers, catch floors far away): left out
         if (!(X > -200 && X < W + 200 && Z > -200 && Z < W + 200)) { outside++; continue; }
         const rec = await shapeFor(o.shapeName);
-        const visible = o.isRenderEnabled !== false && o.isRenderEnabled !== 0 && !!rec.mesh;
+        // isRenderEnabled is false on objects BeamNG draws all the same (1690 of 1706 in one map):
+        // not a visibility switch, so every object with a model is shown
+        const visible = !!rec.mesh;
         const wantCol = !/^none$/i.test(String(o.collisionType || 'Collision Mesh')) && !!rec.col;
         if (!visible && !wantCol) { skipped++; continue; }
         let sc = o.scale;
@@ -5490,7 +5492,7 @@ footer p { margin: 0 0 6px; }
       }
       objectReport.gridEntries = gridEntries;
       if (outside) notes.push(`${outside} object(s) placed outside the map left out.`);
-      if (noCol) notes.push(`${noCol} very large object(s) (e.g. invisible boundary walls) kept without collision: RoR's collision grid can't take them.`);
+      if (noCol) notes.push(`${noCol} very large object(s) (e.g. long boundary walls) kept without collision (RoR's collision grid can't take them).`);
       files.push({ path: `${base}-objects.material`, data: matText.join('\n') });
       objectReport.placed = placed; objectReport.models = shapes.size; objectReport.collisionTris = nTris;
       if (skipped) notes.push(`${skipped} object(s) left out (no model, invisible without collision).`);
