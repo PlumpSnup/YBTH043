@@ -227,7 +227,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v67';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v68';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5008,6 +5008,38 @@ footer p { margin: 0 0 6px; }
    * Convert a BeamNG level to a RoR terrain (heightmap, ground texture layers, spawn point).
    * entries: zip entries ({path, read()}). Returns {files, report}.
    */
+  /**
+   * Split triangles (one material) until each spans at most maxLen in local x and y (z is up):
+   * the longest edge, measured across the ground, is halved.
+   */
+  function splitTrisXY(g, maxLen) {
+    const P = Array.from(g.pos), out = [];
+    const stack = [];
+    for (const sb of g.subs) for (let i = 0; i + 2 < sb.idx.length; i += 3) stack.push([sb.idx[i], sb.idx[i + 1], sb.idx[i + 2]]);
+    const mid = new Map();
+    const midpoint = (a, b) => {
+      const k = a < b ? a + ',' + b : b + ',' + a;
+      if (mid.has(k)) return mid.get(k);
+      const n = P.length / 3;
+      for (let c = 0; c < 3; c++) P.push((P[a * 3 + c] + P[b * 3 + c]) / 2);
+      mid.set(k, n);
+      return n;
+    };
+    const d2 = (a, b) => (P[a * 3] - P[b * 3]) ** 2 + (P[a * 3 + 1] - P[b * 3 + 1]) ** 2;
+    let guard = 0;
+    while (stack.length) {
+      const t = stack.pop();
+      const xs = t.map((v) => P[v * 3]), ys = t.map((v) => P[v * 3 + 1]);
+      const ext = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+      if (ext <= maxLen || ++guard > 2e6) { out.push(t[0], t[1], t[2]); continue; }
+      const e = [d2(t[0], t[1]), d2(t[1], t[2]), d2(t[2], t[0])];
+      const k = e.indexOf(Math.max(...e));
+      const a = t[k], b = t[(k + 1) % 3], c = t[(k + 2) % 3], m = midpoint(a, b);
+      stack.push([a, m, c], [m, b, c]);
+    }
+    const nV = P.length / 3;
+    return { pos: Float64Array.from(P), nrm: new Float64Array(nV * 3).fill(0).map((_, i) => (i % 3 === 2 ? 1 : 0)), uv: new Float64Array(nV * 2), subs: [{ material: g.subs[0] ? g.subs[0].material : 'none', idx: out }] };
+  }
   /** Angles (degrees) a, b, c with Q = Rx(a) * Ry(b) * Rz(c), Q a 3x3 rotation (rows). */
   function eulerXYZ(Q) {
     const d = 180 / Math.PI;
@@ -5369,50 +5401,103 @@ footer p { margin: 0 0 6px; }
         const cg = await merge(geo(col.length ? col : chosen), async () => hiddenMat);
         if (cg) {
           rec.col = `${rec.id}-col.mesh`;
-          rec.colTris = cg.subs.reduce((a, sb) => a + sb.idx.length / 3, 0);
-          files.push({ path: rec.col, data: writeOgreMesh(cg.pos, cg.nrm, cg.uv, cg.subs), binary: true });
+          rec.cg = cg; // written at the end, once the largest scale it is placed at is known
+          rec.maxScale = 0;
         }
         return rec;
       };
       const odefs = new Map();
-      let placed = 0, skipped = 0;
+      let placed = 0, skipped = 0, outside = 0, noCol = 0;
       const fmt = (v) => (Math.abs(v) < 1e-6 ? 0 : +v.toFixed(4));
+      const mul = (A, B) => A.map((row) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+      const Pm = [[1, 0, 0], [0, 0, 1], [0, -1, 0]], PmT = [[1, 0, 0], [0, 0, -1], [0, 1, 0]];
+      const insts = [];
       for (let i = 0; i < statics.length; i++) {
         const o = statics[i];
         if (i % 50 === 0) log(`Objects: ${i} of ${statics.length}…`);
+        const p = Array.isArray(o.position) ? o.position.map(Number) : [0, 0, 0];
+        const X = p[0] - pos[0], Y = p[2] - pos[2], Z = W - (p[1] - pos[1]);
+        // placed outside the map (leftovers, catch floors far away): left out
+        if (!(X > -200 && X < W + 200 && Z > -200 && Z < W + 200)) { outside++; continue; }
         const rec = await shapeFor(o.shapeName);
-        const visible = o.isRenderEnabled !== false && o.isRenderEnabled !== 0;
-        const colType = String(o.collisionType || 'Collision Mesh');
-        const collide = !/^none$/i.test(colType) && !!rec.col;
-        if ((!visible || !rec.mesh) && !collide) { skipped++; continue; }
+        const visible = o.isRenderEnabled !== false && o.isRenderEnabled !== 0 && !!rec.mesh;
+        const wantCol = !/^none$/i.test(String(o.collisionType || 'Collision Mesh')) && !!rec.col;
+        if (!visible && !wantCol) { skipped++; continue; }
         let sc = o.scale;
         if (typeof sc === 'number') sc = [sc, sc, sc];
         if (!Array.isArray(sc) || sc.length < 3) sc = [1, 1, 1];
         sc = sc.map((v) => num(v, 1));
-        const okey = `${rec.id}|${visible && rec.mesh ? 1 : 0}|${collide ? 1 : 0}|${sc.map((v) => v.toFixed(3)).join(',')}`;
+        // BeamNG rotationMatrix: three local axes (x, y, z) in world space.
+        // RoR: orientation Q = P R P^T (P: BeamNG -> RoR axes), applied as Rx(a) Ry(b) Rz(c)
+        const r = Array.isArray(o.rotationMatrix) && o.rotationMatrix.length >= 9 ? o.rotationMatrix.map(Number) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        const R = [[r[0], r[3], r[6]], [r[1], r[4], r[7]], [r[2], r[5], r[8]]];
+        const Q = mul(mul(Pm, R), PmT);
+        if (wantCol) rec.maxScale = Math.max(rec.maxScale, Math.abs(sc[0]), Math.abs(sc[1]), Math.abs(sc[2]));
+        insts.push({ rec, sc, Q, pos: [X, Y, Z], visible, collide: wantCol });
+      }
+      // RoR files each collision triangle under every 2 m ground cell its bounding box covers:
+      // a triangle kilometres long (invisible boundary walls) means millions of entries and a
+      // load that never ends. Collision triangles are cut to at most ~12 m across, and each
+      // placed object's entries are counted the way RoR does; too costly ones keep no collision.
+      for (const rec of shapes.values()) {
+        if (!rec.cg || !rec.maxScale) continue;
+        rec.sp = splitTrisXY(rec.cg, 12 / Math.max(1e-3, rec.maxScale));
+        rec.colTris = rec.sp.subs[0].idx.length / 3;
+        rec.cg = null;
+      }
+      const PER_OBJECT = 2e6, TOTAL = 25e6;
+      for (const it of insts) {
+        if (!it.collide) continue;
+        const sp = it.rec.sp;
+        if (!sp) { it.collide = false; continue; }
+        const T = mul(it.Q, Pm); // RoR applies Q and then its own -90 degree pitch (= Pm)
+        const nV = sp.pos.length / 3, wx = new Float64Array(nV), wz = new Float64Array(nV);
+        for (let v = 0; v < nV; v++) {
+          const x = sp.pos[v * 3] * it.sc[0], y = sp.pos[v * 3 + 1] * it.sc[1], z = sp.pos[v * 3 + 2] * it.sc[2];
+          wx[v] = T[0][0] * x + T[0][1] * y + T[0][2] * z + it.pos[0];
+          wz[v] = T[2][0] * x + T[2][1] * y + T[2][2] * z + it.pos[2];
+        }
+        const idx = sp.subs[0].idx;
+        const cell = (v) => Math.max(0, Math.ceil(v / 2));
+        let n = 0;
+        for (let i = 0; i < idx.length && n <= PER_OBJECT; i += 3) {
+          const a = idx[i], b2 = idx[i + 1], c = idx[i + 2];
+          const x0 = cell(Math.min(wx[a], wx[b2], wx[c]) - 0.1), x1 = cell(Math.max(wx[a], wx[b2], wx[c]) + 0.1);
+          const z0 = cell(Math.min(wz[a], wz[b2], wz[c]) - 0.1), z1 = cell(Math.max(wz[a], wz[b2], wz[c]) + 0.1);
+          n += (x1 - x0 + 1) * (z1 - z0 + 1);
+        }
+        it.cells = n;
+      }
+      let gridEntries = 0;
+      for (const it of insts.filter((x) => x.collide).sort((x, y) => x.cells - y.cells)) {
+        if (it.cells > PER_OBJECT || gridEntries + it.cells > TOTAL) { it.collide = false; noCol++; continue; }
+        gridEntries += it.cells;
+        nTris += it.rec.colTris;
+        it.rec.colUsed = true;
+      }
+      for (const rec of shapes.values()) {
+        if (rec.sp && rec.colUsed) files.push({ path: rec.col, data: writeOgreMesh(rec.sp.pos, rec.sp.nrm, rec.sp.uv, rec.sp.subs), binary: true });
+        rec.sp = null;
+      }
+      for (const it of insts) {
+        const { rec, sc } = it;
+        if (!it.visible && !it.collide) { skipped++; continue; }
+        const okey = `${rec.id}|${it.visible ? 1 : 0}|${it.collide ? 1 : 0}|${sc.map((v) => v.toFixed(3)).join(',')}`;
         let oname = odefs.get(okey);
         if (!oname) {
           oname = `${rec.id}-${odefs.size}`;
           odefs.set(okey, oname);
-          const L = [visible && rec.mesh ? rec.mesh : 'none', sc.map((v) => +v.toFixed(4)).join(', ')];
-          if (collide) L.push('beginmesh', `mesh ${rec.col}`, 'stdfriction concrete', 'endmesh');
+          const L = [it.visible ? rec.mesh : 'none', sc.map((v) => +v.toFixed(4)).join(', ')];
+          if (it.collide) L.push('beginmesh', `mesh ${rec.col}`, 'stdfriction concrete', 'endmesh');
           L.push('end', '');
           files.push({ path: `${oname}.odef`, data: L.join('\n') });
         }
-        if (collide) nTris += rec.colTris || 0;
-        // BeamNG rotationMatrix: three local axes (x, y, z) in world space
-        const r = Array.isArray(o.rotationMatrix) && o.rotationMatrix.length >= 9 ? o.rotationMatrix.map(Number) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
-        const R = [[r[0], r[3], r[6]], [r[1], r[4], r[7]], [r[2], r[5], r[8]]];
-        // RoR: orientation Q = P R P^T (P: BeamNG -> RoR axes), applied as Rx(a) Ry(b) Rz(c)
-        const Pm = [[1, 0, 0], [0, 0, 1], [0, -1, 0]];
-        const mul = (A, B) => A.map((row, i2) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
-        const Q = mul(mul(Pm, R), [[1, 0, 0], [0, 0, -1], [0, 1, 0]]);
-        const eul = eulerXYZ(Q);
-        const p = Array.isArray(o.position) ? o.position.map(Number) : [0, 0, 0];
-        const X = p[0] - pos[0], Y = p[2] - pos[2], Z = W - (p[1] - pos[1]);
-        tobjLines.push(`${fmt(X)}, ${fmt(Y)}, ${fmt(Z)}, ${eul.map(fmt).join(', ')}, ${oname}`);
+        tobjLines.push(`${it.pos.map(fmt).join(', ')}, ${eulerXYZ(it.Q).map(fmt).join(', ')}, ${oname}`);
         placed++;
       }
+      objectReport.gridEntries = gridEntries;
+      if (outside) notes.push(`${outside} object(s) placed outside the map left out.`);
+      if (noCol) notes.push(`${noCol} very large object(s) (e.g. invisible boundary walls) kept without collision: RoR's collision grid can't take them.`);
       files.push({ path: `${base}-objects.material`, data: matText.join('\n') });
       objectReport.placed = placed; objectReport.models = shapes.size; objectReport.collisionTris = nTris;
       if (skipped) notes.push(`${skipped} object(s) left out (no model, invisible without collision).`);
@@ -5429,7 +5514,7 @@ footer p { margin: 0 0 6px; }
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
