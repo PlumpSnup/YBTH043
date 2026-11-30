@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v66';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v67';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -2809,7 +2809,7 @@
    * Parse a Collada file. Returns {meshes: Map(name -> {name, matrix, geometry, materials})}
    * where geometry = {prims: [{material, tris: [[pi, ni, ti] x3]...]}} built lazily.
    */
-  function parseCollada(text) {
+  function parseCollada(text, popts) {
     const doc = parseXML(text);
     const collada = xkid(doc, 'COLLADA') || doc.children[0];
     const byId = new Map();
@@ -2835,9 +2835,12 @@
       }
       return m;
     }
-    function visit(node, parentM, depth) {
+    function visit(node, parentM, depth, root) {
       if (depth > 50) return;
-      const M = m4.mul(parentM, localMatrix(node));
+      // Torque shapes (map objects): the top node (base00, bounds) is the shape's origin and
+      // its own transform is not applied
+      const M = popts && popts.torque && depth === 0 ? parentM : m4.mul(parentM, localMatrix(node));
+      root = root || node.attrs.name || node.attrs.id || '';
       for (const ig of xkids(node, 'instance_geometry')) {
         const geo = ref(ig.attrs.url);
         if (!geo) continue;
@@ -2848,11 +2851,11 @@
           binds.set(im.attrs.symbol, mat ? (mat.attrs.name || mat.attrs.id) : String(im.attrs.target || '').replace(/^#/, '').replace(/-material$/, ''));
         }
         const name = node.attrs.name || node.attrs.id || geo.attrs.name || geo.attrs.id;
-        const item = { name, matrix: M, geo, binds };
+        const item = { name, matrix: M, geo, binds, root };
         for (const key of new Set([name, node.attrs.id, geo.attrs.name].filter(Boolean))) if (!meshes.has(key)) meshes.set(key, item);
       }
-      for (const inst of xkids(node, 'instance_node')) { const n2 = ref(inst.attrs.url); if (n2) visit(n2, M, depth + 1); }
-      for (const ch of xkids(node, 'node')) visit(ch, M, depth + 1);
+      for (const inst of xkids(node, 'instance_node')) { const n2 = ref(inst.attrs.url); if (n2) visit(n2, M, depth + 1, root); }
+      for (const ch of xkids(node, 'node')) visit(ch, M, depth + 1, root);
     }
     const scenes = xkid(collada, 'library_visual_scenes');
     for (const vs of xkids(scenes, 'visual_scene')) for (const nd of xkids(vs, 'node')) visit(nd, base, 0);
@@ -4798,6 +4801,14 @@
    * Convert a BeamNG level to a RoR terrain (heightmap, ground texture layers, spawn point).
    * entries: zip entries ({path, read()}). Returns {files, report}.
    */
+  /** Angles (degrees) a, b, c with Q = Rx(a) * Ry(b) * Rz(c), Q a 3x3 rotation (rows). */
+  function eulerXYZ(Q) {
+    const d = 180 / Math.PI;
+    const sb = Math.max(-1, Math.min(1, Q[0][2]));
+    const b = Math.asin(sb);
+    if (Math.abs(sb) > 0.99999) return [Math.atan2(Q[2][1], Q[1][1]) * d, b * d, 0];
+    return [Math.atan2(-Q[1][2], Q[2][2]) * d, b * d, Math.atan2(-Q[0][1], Q[0][0]) * d];
+  }
   async function convertMap(entries, opts, log) {
     opts = opts || {}; log = log || (() => {});
     const notes = [];
@@ -5026,18 +5037,192 @@
       'GlobalColourMapEnabled=0', 'ReceiveDynamicShadowsDepth=0', 'CompositeMapSize=2048', 'CompositeMapDistance=3000',
       'SkirtSize=30', 'LightMapSize=1024', 'CastsDynamicShadows=0', 'MaxPixelError=3', '',
     ].join('\n') });
-    files.push({ path: `${base}.tobj`, data: '// objects: not converted yet\n' });
+    // ---- objects (TSStatic): fixed, solid RoR objects (.odef) with mesh collision ----
+    const objectReport = {};
+    const tobjLines = ['// converted from BeamNG by jbeam2ror', 'set_default_rendering_distance 1500'];
+    if (opts.objects !== false) await (async () => {
+      const statics = items.filter((o) => o.class === 'TSStatic' && typeof o.shapeName === 'string');
+      if (!statics.length) return;
+      // materials: *.materials.json and old materials.cs, looked up by mapTo/name (any case)
+      const omats = new Map();
+      const addMat = (keyName, def, file) => { for (const n of [def.mapTo, def.name, keyName]) if (typeof n === 'string' && n && !omats.has(n.toLowerCase())) omats.set(n.toLowerCase(), { def, file }); };
+      for (const e of entries) {
+        const p = e.path.replace(/\\/g, '/').toLowerCase();
+        if (!p.includes(`levels/${lvlLow}/`)) continue;
+        if (/materials\.json$/.test(p)) {
+          let d; try { d = parseJBeam(await readText(e), e.path); } catch (err) { continue; }
+          for (const [k, v] of Object.entries(d)) if (isDict(v) && /^material$/i.test(String(v.class || ''))) addMat(k, v, e.path);
+        } else if (/\.cs$/.test(p)) {
+          const t = await readText(e);
+          const re = /(?:singleton|new)\s+Material\s*\(\s*([^)\s]+)\s*\)\s*\{([\s\S]*?)\n\s*\};/g;
+          let m;
+          while ((m = re.exec(t))) {
+            const body = m[2], get = (k) => { const r = new RegExp(`\\b${k}\\s*(?:\\[\\s*0\\s*\\])?\\s*=\\s*"([^"]*)"`, 'i').exec(body); return r ? r[1] : undefined; };
+            const st = { colorMap: get('diffuseMap') || get('baseTex'), diffuseColor: (get('diffuseColor') || '').trim() ? get('diffuseColor').trim().split(/\s+/).map(Number) : undefined };
+            addMat(m[1], { mapTo: get('mapTo'), name: m[1], Stages: [st], translucent: /^(1|true)$/i.test(get('translucent') || ''), alphaTest: /^(1|true)$/i.test(get('alphaTest') || ''), alphaRef: num(get('alphaRef'), 0), doubleSided: /^(1|true)$/i.test(get('doubleSided') || '') }, e.path);
+          }
+        }
+      }
+      const hiddenMat = `j2r/${base}/hidden`;
+      const matText = [`material ${hiddenMat}`, '{', '\ttechnique', '\t{', '\t\tpass', '\t\t{', '\t\t\tcolour_write off', '\t\t\tdepth_write off', '\t\t}', '\t}', '}', ''];
+      const madeMats = new Map(), madeTex = new Map();
+      let missingMats = 0;
+      const findAnyTex = (ref, fromFile) => {
+        const t = findTex(ref);
+        if (t || typeof ref !== 'string') return t;
+        if (!ref.includes('/') && fromFile) return findTex(fromFile.replace(/[^/]*$/, '') + ref);
+        return null;
+      };
+      const objMaterial = async (bng) => {
+        const key = String(bng || '').replace(/(-material)+$/i, '');
+        if (madeMats.has(key.toLowerCase())) return madeMats.get(key.toLowerCase());
+        const name = `j2r/${base}/${key.replace(/[^A-Za-z0-9_.-]+/g, '_') || 'none'}`;
+        madeMats.set(key.toLowerCase(), name);
+        const found = omats.get(key.toLowerCase());
+        const def = found ? found.def : null;
+        if (!def) missingMats++;
+        const stages = def && Array.isArray(def.Stages) ? def.Stages.filter(isDict) : [];
+        const s0 = stages[0] || {};
+        let texEntry = null;
+        for (const st of stages) { const r = st.baseColorMap || st.colorMap || st.diffuseMap; if (r) { texEntry = findAnyTex(r, found.file); break; } }
+        let col = Array.isArray(s0.baseColorFactor) ? s0.baseColorFactor.slice(0, 3).map(Number) : Array.isArray(s0.diffuseColor) ? s0.diffuseColor.slice(0, 3).map(Number) : [0.6, 0.6, 0.6];
+        if (!texEntry && !def) col = [0.55, 0.55, 0.57];
+        const alphaTest = !!def && (def.alphaTest === true || def.alphaTest === 1);
+        const translucent = !!def && def.translucent === true && !alphaTest;
+        const L2 = [`material ${name}`, '{', '\treceive_shadows on', '\ttechnique', '\t{', '\t\tpass', '\t\t{',
+          `\t\t\tambient ${col.map((v) => (+v || 0).toFixed(3)).join(' ')}`, `\t\t\tdiffuse ${col.map((v) => (+v || 0).toFixed(3)).join(' ')} 1`];
+        if (def && def.doubleSided) L2.push('\t\t\tcull_hardware none');
+        if (alphaTest) L2.push(`\t\t\talpha_rejection greater ${Math.max(1, Math.min(254, Math.round(num(def.alphaRef, 100) || 100)))}`);
+        if (translucent) L2.push('\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off');
+        if (texEntry) {
+          let tname = madeTex.get(texEntry.path);
+          if (!tname) {
+            const ext = texEntry.path.split('.').pop().toLowerCase();
+            tname = `${base}-obj${madeTex.size}.${ext}`;
+            let data = await texEntry.read();
+            if (ext === 'dds') { try { data = convertTexture(data, texEntry.path, null, 1024).data; } catch (err) { notes.push(`${texEntry.path}: ${err.message}`); } }
+            files.push({ path: tname, data, binary: true });
+            madeTex.set(texEntry.path, tname);
+          }
+          L2.push('\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${tname}`, '\t\t\t}');
+        }
+        L2.push('\t\t}', '\t}', '}', '');
+        matText.push(...L2);
+        return name;
+      };
+      // geometry merge: several Collada items into one {pos, nrm, uv, subs}
+      const merge = async (geos, matFor) => {
+        const P = [], Nn = [], T = [], subs = new Map();
+        for (const g of geos) {
+          const off = P.length / 3;
+          for (let i = 0; i < g.pos.length; i++) { P.push(g.pos[i]); Nn.push(g.nrm[i]); }
+          for (let i = 0; i < g.pos.length / 3; i++) { T.push(g.uv[2 * i] || 0, g.uv[2 * i + 1] || 0); }
+          for (const sb of g.subs) {
+            const mname = await matFor(sb.material);
+            if (!subs.has(mname)) subs.set(mname, []);
+            const arr = subs.get(mname);
+            for (const ix of sb.idx) arr.push(ix + off);
+          }
+        }
+        if (!P.length) return null;
+        return { pos: Float64Array.from(P), nrm: Float64Array.from(Nn), uv: Float64Array.from(T), subs: [...subs].map(([material, idx]) => ({ material, idx })) };
+      };
+      // one mesh (+ collision mesh) per shape file
+      const shapes = new Map();
+      let nTris = 0;
+      const shapeFor = async (shapeName, wantCol) => {
+        const k = shapeName.toLowerCase();
+        if (shapes.has(k)) return shapes.get(k);
+        const rec = { mesh: null, col: null, id: `${base}-o${shapes.size}` };
+        shapes.set(k, rec);
+        const dae = byPath.get(shapeName.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()) || byName.get(shapeName.split('/').pop().toLowerCase());
+        if (!dae || !/\.dae$/i.test(dae.path)) { notes.push(`Object model ${shapeName.split('/').pop()}: not in the zip as .dae; left out.`); return rec; }
+        let doc;
+        try { doc = parseCollada(await readText(dae)); } catch (err) { notes.push(`Object model ${dae.path.split('/').pop()}: ${err.message}`); return rec; }
+        const seen = new Set(), vis = [], col = [];
+        for (const it of doc.meshes.values()) {
+          if (seen.has(it)) continue; seen.add(it);
+          const nm = String(it.name || '');
+          if (/^bounds$/i.test(it.root)) continue;
+          if (/^col|collision|^los/i.test(nm)) { col.push(it); continue; }
+          if (/^nulldetail|^bounds/i.test(nm)) continue;
+          const m = /^(.*?)_?a?(-?\d+)$/.exec(nm.replace(/Mesh$/, ''));
+          vis.push({ it, size: m ? +m[2] : null });
+        }
+        // highest detail level only (Torque names meshes <name>_a<size>)
+        const sizes = vis.map((v) => v.size).filter((x) => x !== null && x > 0);
+        const top = sizes.length ? Math.max(...sizes) : null;
+        const chosen = vis.filter((v) => v.size === null || v.size === top).map((v) => v.it);
+        const geo = (list) => list.map((it) => { try { return colladaGeometry(doc, it); } catch (err) { return null; } }).filter(Boolean);
+        const vg = await merge(geo(chosen), objMaterial);
+        if (vg) {
+          rec.mesh = `${rec.id}.mesh`;
+          files.push({ path: rec.mesh, data: writeOgreMesh(vg.pos, vg.nrm, vg.uv, vg.subs), binary: true });
+        }
+        const cg = await merge(geo(col.length ? col : chosen), async () => hiddenMat);
+        if (cg) {
+          rec.col = `${rec.id}-col.mesh`;
+          rec.colTris = cg.subs.reduce((a, sb) => a + sb.idx.length / 3, 0);
+          files.push({ path: rec.col, data: writeOgreMesh(cg.pos, cg.nrm, cg.uv, cg.subs), binary: true });
+        }
+        return rec;
+      };
+      const odefs = new Map();
+      let placed = 0, skipped = 0;
+      const fmt = (v) => (Math.abs(v) < 1e-6 ? 0 : +v.toFixed(4));
+      for (let i = 0; i < statics.length; i++) {
+        const o = statics[i];
+        if (i % 50 === 0) log(`Objects: ${i} of ${statics.length}…`);
+        const rec = await shapeFor(o.shapeName);
+        const visible = o.isRenderEnabled !== false && o.isRenderEnabled !== 0;
+        const colType = String(o.collisionType || 'Collision Mesh');
+        const collide = !/^none$/i.test(colType) && !!rec.col;
+        if ((!visible || !rec.mesh) && !collide) { skipped++; continue; }
+        let sc = o.scale;
+        if (typeof sc === 'number') sc = [sc, sc, sc];
+        if (!Array.isArray(sc) || sc.length < 3) sc = [1, 1, 1];
+        sc = sc.map((v) => num(v, 1));
+        const okey = `${rec.id}|${visible && rec.mesh ? 1 : 0}|${collide ? 1 : 0}|${sc.map((v) => v.toFixed(3)).join(',')}`;
+        let oname = odefs.get(okey);
+        if (!oname) {
+          oname = `${rec.id}-${odefs.size}`;
+          odefs.set(okey, oname);
+          const L = [visible && rec.mesh ? rec.mesh : 'none', sc.map((v) => +v.toFixed(4)).join(', ')];
+          if (collide) L.push('beginmesh', `mesh ${rec.col}`, 'stdfriction concrete', 'endmesh');
+          L.push('end', '');
+          files.push({ path: `${oname}.odef`, data: L.join('\n') });
+        }
+        if (collide) nTris += rec.colTris || 0;
+        // BeamNG rotationMatrix: three local axes (x, y, z) in world space
+        const r = Array.isArray(o.rotationMatrix) && o.rotationMatrix.length >= 9 ? o.rotationMatrix.map(Number) : [1, 0, 0, 0, 1, 0, 0, 0, 1];
+        const R = [[r[0], r[3], r[6]], [r[1], r[4], r[7]], [r[2], r[5], r[8]]];
+        // RoR: orientation Q = P R P^T (P: BeamNG -> RoR axes), applied as Rx(a) Ry(b) Rz(c)
+        const Pm = [[1, 0, 0], [0, 0, 1], [0, -1, 0]];
+        const mul = (A, B) => A.map((row, i2) => [0, 1, 2].map((j) => row[0] * B[0][j] + row[1] * B[1][j] + row[2] * B[2][j]));
+        const Q = mul(mul(Pm, R), [[1, 0, 0], [0, 0, -1], [0, 1, 0]]);
+        const eul = eulerXYZ(Q);
+        const p = Array.isArray(o.position) ? o.position.map(Number) : [0, 0, 0];
+        const X = p[0] - pos[0], Y = p[2] - pos[2], Z = W - (p[1] - pos[1]);
+        tobjLines.push(`${fmt(X)}, ${fmt(Y)}, ${fmt(Z)}, ${eul.map(fmt).join(', ')}, ${oname}`);
+        placed++;
+      }
+      files.push({ path: `${base}-objects.material`, data: matText.join('\n') });
+      objectReport.placed = placed; objectReport.models = shapes.size; objectReport.collisionTris = nTris;
+      if (skipped) notes.push(`${skipped} object(s) left out (no model, invisible without collision).`);
+      if (missingMats) notes.push(`${missingMats} object material(s) not in the map (BeamNG's own game files); shown plain grey.`);
+    })();
+    files.push({ path: `${base}.tobj`, data: tobjLines.join('\n') + '\n' });
     files.push({ path: `${base}.terrn2`, data: [
       '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1',
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
       'CategoryID = 129', 'Version = 2', `GUID = ${guid}`, '', '[Authors]', `terrain = ${String(info.authors || 'unknown').replace(/[\r\n]+/g, ' ')}`, 'conversion = jbeam2ror', '',
       '[Objects]', `${base}.tobj=`, '',
     ].join('\n') });
-    const report = { level: lvl, title, size: `${W} x ${W} m`, heights: `0-${maxH} m scale`, layers: layers.map((l) => `${l.mat} (${l.size} m tiles)`), start: sp ? sp.name : 'centre', notes };
+    const report = { level: lvl, title, size: `${W} x ${W} m`, heights: `0-${maxH} m scale`, layers: layers.map((l) => `${l.mat} (${l.size} m tiles)`), start: sp ? sp.name : 'centre', objects: objectReport, notes };
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
