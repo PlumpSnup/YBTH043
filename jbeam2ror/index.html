@@ -176,6 +176,15 @@ footer p { margin: 0 0 6px; }
     </section>
 
     <details class="sheet" style="padding:12px 16px" open>
+      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures and spawn point only)</summary>
+      <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
+        <p style="margin:0">Pick the map's zip (the one that goes in BeamNG's mods folder). You get a zip to put in Rigs of Rods' <span class="mono">Documents\My Games\Rigs of Rods\mods</span> folder; the map then shows up in the terrain list. Buildings, roads, trees and water are not converted yet.</p>
+        <div class="row"><input type="file" id="mapFile" accept=".zip"><button type="button" class="primary" id="mapBtn">Convert map</button><span class="status" id="mapStatus"></span></div>
+        <div id="mapReport" style="font-size:13px"></div>
+      </div>
+    </details>
+
+    <details class="sheet" style="padding:12px 16px" open>
       <summary><b>Split a big file for GitHub</b> (any file: a map, a mod)</summary>
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
         <p style="margin:0">GitHub's web upload takes files up to 25 MB. 1) Pick the file with the box below. 2) Click <b>Split into parts</b>. 3) Click each <b>Part</b> button to download it: numbered files of 24 MB (<span class="mono">name.zip.part01of13.zip</span>, …). Upload all of them together; they are joined back into the original file afterwards.</p>
@@ -534,6 +543,35 @@ footer p { margin: 0 0 6px; }
       }
       msg.textContent = `Saved ${outs.length} files of at most 24 MB (${wanted.length} model/material files, ${(bytes.length / 1048576).toFixed(0)} MB in all). Upload all ${outs.length} to GitHub. If your browser asked whether to allow several downloads, allow it.`;
     } catch (err) { msg.textContent = `Couldn't save the model files: ${err.message}`; }
+  });
+
+  // BeamNG map -> RoR terrain (terrain heights, ground layers, spawn point)
+  $('mapBtn').addEventListener('click', async () => {
+    const msg = $('mapStatus'), out = $('mapReport');
+    const f = $('mapFile').files && $('mapFile').files[0];
+    out.innerHTML = '';
+    if (!f) { msg.textContent = 'Pick the map zip first.'; return; }
+    $('mapBtn').disabled = true;
+    try {
+      msg.textContent = 'Reading the zip…';
+      const entries = await J2R.openZip(f);
+      const r = await J2R.convertMap(entries, {}, (m) => { msg.textContent = m; });
+      msg.textContent = 'Packing…';
+      const bytes = await J2R.makeZipCompressed(r.files.map((x) => ({ path: x.path, data: x.data })));
+      const rep = r.report;
+      out.innerHTML = `<p style="margin:4px 0"><b>${esc(rep.title || rep.level)}</b> · ${esc(rep.size)} · spawn: ${esc(rep.start)} · converter ${esc(J2R.version)}</p>
+        <p style="margin:4px 0">Ground layers: ${rep.layers.map(esc).join(', ')}</p>
+        ${rep.notes && rep.notes.length ? `<ul style="margin:4px 0">${rep.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}`;
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'primary';
+      const name = `${r.fileBase}.zip`;
+      btn.textContent = `Save ${name} (${(bytes.length / 1048576).toFixed(1)} MB)`;
+      const note = document.createElement('span'); note.className = 'status';
+      btn.addEventListener('click', () => saveFile(name, bytes, note, 'put it in the Rigs of Rods mods folder'));
+      const row = document.createElement('div'); row.className = 'row'; row.append(btn, note); out.appendChild(row);
+      msg.textContent = 'Done.';
+    } catch (err) { msg.textContent = `Failed: ${err && err.message ? err.message : err}`; }
+    $('mapBtn').disabled = false;
   });
 
   // Any file into 24 MB parts for GitHub's web upload (read slice by slice: big files are fine).

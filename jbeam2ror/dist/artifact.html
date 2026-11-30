@@ -169,6 +169,15 @@ footer p { margin: 0 0 6px; }
     </section>
 
     <details class="sheet" style="padding:12px 16px" open>
+      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures and spawn point only)</summary>
+      <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
+        <p style="margin:0">Pick the map's zip (the one that goes in BeamNG's mods folder). You get a zip to put in Rigs of Rods' <span class="mono">Documents\My Games\Rigs of Rods\mods</span> folder; the map then shows up in the terrain list. Buildings, roads, trees and water are not converted yet.</p>
+        <div class="row"><input type="file" id="mapFile" accept=".zip"><button type="button" class="primary" id="mapBtn">Convert map</button><span class="status" id="mapStatus"></span></div>
+        <div id="mapReport" style="font-size:13px"></div>
+      </div>
+    </details>
+
+    <details class="sheet" style="padding:12px 16px" open>
       <summary><b>Split a big file for GitHub</b> (any file: a map, a mod)</summary>
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
         <p style="margin:0">GitHub's web upload takes files up to 25 MB. 1) Pick the file with the box below. 2) Click <b>Split into parts</b>. 3) Click each <b>Part</b> button to download it: numbered files of 24 MB (<span class="mono">name.zip.part01of13.zip</span>, …). Upload all of them together; they are joined back into the original file afterwards.</p>
@@ -211,7 +220,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v63';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v64';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4935,7 +4944,213 @@ footer p { margin: 0 0 6px; }
     }));
   }
 
-  const api = { decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  // ===========================================================================
+  // BeamNG maps (levels) -> RoR terrains. Step 1-2: terrain shape and ground textures.
+  // ===========================================================================
+  /** Uncompressed 32-bit DDS (exact values, e.g. for terrain blend maps). */
+  function rawDDS(w, h, rgba) {
+    const out = new Uint8Array(128 + w * h * 4), dv = new DataView(out.buffer);
+    dv.setUint32(0, 0x20534444, true); dv.setUint32(4, 124, true); dv.setUint32(8, 0x1 | 0x2 | 0x4 | 0x1000 | 0x8, true);
+    dv.setUint32(12, h, true); dv.setUint32(16, w, true); dv.setUint32(20, w * 4, true);
+    dv.setUint32(76, 32, true); dv.setUint32(80, 0x41, true); dv.setUint32(88, 32, true); // RGB + alpha
+    dv.setUint32(92, 0x00ff0000, true); dv.setUint32(96, 0x0000ff00, true); dv.setUint32(100, 0x000000ff, true); dv.setUint32(104, 0xff000000, true);
+    dv.setUint32(108, 0x1000, true);
+    for (let i = 0; i < w * h; i++) { const o = 128 + i * 4; out[o] = rgba[i * 4 + 2]; out[o + 1] = rgba[i * 4 + 1]; out[o + 2] = rgba[i * 4]; out[o + 3] = rgba[i * 4 + 3]; }
+    return out;
+  }
+
+  /** The BeamNG levels in a set of zip entries. */
+  function listMaps(entries) {
+    const out = [];
+    for (const e of entries) {
+      const m = /^(?:.*\/)?levels\/([^/]+)\/[^/]*\.terrain\.json$/i.exec(e.path.replace(/\\/g, '/'));
+      if (m) out.push({ level: m[1], terrainJson: e });
+    }
+    return out;
+  }
+
+  /**
+   * Convert a BeamNG level to a RoR terrain (heightmap, ground texture layers, spawn point).
+   * entries: zip entries ({path, read()}). Returns {files, report}.
+   */
+  async function convertMap(entries, opts, log) {
+    opts = opts || {}; log = log || (() => {});
+    const notes = [];
+    const maps = listMaps(entries);
+    if (!maps.length) throw new Error('No BeamNG map (levels/<name>/*.terrain.json) in this zip.');
+    const map = maps.find((m) => !opts.level || m.level.toLowerCase() === String(opts.level).toLowerCase()) || maps[0];
+    const lvl = map.level, lvlLow = lvl.toLowerCase();
+    const byPath = new Map(entries.map((e) => [e.path.replace(/\\/g, '/').toLowerCase().replace(/^.*?(levels\/)/, '$1'), e]));
+    const byName = new Map();
+    for (const e of entries) { const n = e.path.split('/').pop().toLowerCase(); if (!byName.has(n)) byName.set(n, e); }
+    const dec = new TextDecoder();
+    const readText = async (e) => dec.decode(await e.read());
+    const tj = parseJBeam(await readText(map.terrainJson), map.terrainJson.path);
+    // level objects: items.level.json files are one JSON object per line
+    const items = [];
+    for (const e of entries) {
+      const p = e.path.replace(/\\/g, '/').toLowerCase();
+      if (!p.includes(`levels/${lvlLow}/`) || !/items\.level\.json$/.test(p)) continue;
+      for (const line of (await readText(e)).split(/\r?\n/)) { const l = line.trim(); if (!l) continue; try { items.push(JSON.parse(l)); } catch (err) { /* skip a broken line */ } }
+    }
+    const tb = items.find((o) => o.class === 'TerrainBlock') || {};
+    const pos = Array.isArray(tb.position) ? tb.position.map(Number) : [0, 0, 0];
+    const maxH = num(tb.maxHeight, 1000), sq = num(tb.squareSize, 1);
+    // the heightmap file (.ter): version, size, heights (u16), layer map (u8), ...
+    const terName = String(tj.datafile || '').split('/').pop().toLowerCase() || map.terrainJson.path.split('/').pop().replace(/\.terrain\.json$/i, '.ter').toLowerCase();
+    const terEntry = [...entries].find((e) => e.path.toLowerCase().endsWith('/' + terName) || e.path.toLowerCase() === terName);
+    if (!terEntry) throw new Error(`The map's height file ${terName} is not in the zip.`);
+    log('Reading the terrain…');
+    const ter = await terEntry.read();
+    const tdv = new DataView(ter.buffer, ter.byteOffset, ter.byteLength);
+    const N = tdv.getUint32(1, true);
+    if (!(N > 1) || ter.length < 5 + N * N * 3) throw new Error('Unexpected .ter layout.');
+    const hAt = (x, y) => tdv.getUint16(5 + 2 * (y * N + x), true);
+    const layerAt = (x, y) => ter[5 + 2 * N * N + y * N + x];
+    const W = N * sq; // metres
+    // RoR: X = BeamNG x, Z = W - BeamNG y (north at Z=0), Y = height above the terrain base
+    const M = N + 1; // 2^n + 1 points
+    if ((N & (N - 1)) !== 0) notes.push(`The terrain is ${N} points wide (not a power of two); RoR may resample it.`);
+    log('Writing the heightmap…');
+    const raw = new Uint8Array(M * M * 2), rdv = new DataView(raw.buffer);
+    for (let r = 0; r < M; r++) {
+      const y = Math.max(0, Math.min(N - 1, N - r));
+      for (let c = 0; c < M; c++) rdv.setUint16(2 * (r * M + c), hAt(Math.min(N - 1, c), y), true);
+    }
+    // ---- ground textures ----
+    const matNames = Array.isArray(tj.materials) ? tj.materials.map(String) : [];
+    const counts = new Array(matNames.length).fill(0);
+    for (let i = 0; i < N * N; i += 7) { const l = ter[5 + 2 * N * N + i]; if (l < counts.length) counts[l]++; }
+    const terMats = new Map();
+    for (const e of entries) {
+      const p = e.path.toLowerCase();
+      if (!p.includes(`levels/${lvlLow}/`) || !/materials\.json$/.test(p)) continue;
+      let d; try { d = parseJBeam(await readText(e), e.path); } catch (err) { continue; }
+      for (const v of Object.values(d)) if (isDict(v) && v.class === 'TerrainMaterial' && v.internalName && !terMats.has(v.internalName)) terMats.set(v.internalName, v);
+    }
+    const MAX_LAYERS = 6;
+    const order = counts.map((c, i) => [i, c]).filter(([, c]) => c > 0).sort((a, b) => b[1] - a[1]).slice(0, MAX_LAYERS).map(([i]) => i);
+    const findTex = (ref) => {
+      if (typeof ref !== 'string' || !ref) return null;
+      const p = ref.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+      const stem = p.replace(/\.(dds|png|jpe?g|tga)$/, '');
+      for (const c of [p, stem + '.dds', stem + '.png', stem + '.jpg', stem + '.jpeg']) if (byPath.has(c)) return byPath.get(c);
+      const name = stem.split('/').pop();
+      for (const ext of ['.dds', '.png', '.jpg', '.jpeg']) if (byName.has(name + ext)) return byName.get(name + ext);
+      return null;
+    };
+    const base = lvlLow.replace(/[^a-z0-9_]+/g, '_');
+    const files = [];
+    const layers = [];
+    let li = 0;
+    for (const mi of order) {
+      const def = terMats.get(matNames[mi]) || {};
+      // the tiling detail texture is what the ground looks like up close; else the diffuse one
+      const cands = [[def.detailMap, num(def.detailSize, 4)], [def.diffuseMap, num(def.diffuseSize, 4)], [def.macroMap, num(def.macroSize, 16)]];
+      let tex = null, size = 4;
+      for (const [ref, sz] of cands) { const t = findTex(ref); if (t && sz < 200) { tex = t; size = sz; break; } }
+      if (!tex) { notes.push(`Ground material ${matNames[mi]}: no texture in the map; plain grey.`); }
+      let name = null;
+      if (tex) {
+        log(`Ground texture ${li + 1}: ${tex.path.split('/').pop()}…`);
+        const ext = tex.path.split('.').pop().toLowerCase();
+        name = `${base}-layer${li}.${ext === 'dds' ? 'dds' : ext}`;
+        let data = await tex.read();
+        if (ext === 'dds') { try { data = convertTexture(data, tex.path, null, 1024).data; } catch (err) { notes.push(`${tex.path}: ${err.message}`); } }
+        files.push({ path: name, data, binary: true });
+      } else {
+        name = `${base}-layer${li}.dds`;
+        const g = new Uint8Array(16 * 4).fill(140); files.push({ path: name, data: encodeDDS({ w: 4, h: 4, rgba: g }), binary: true });
+      }
+      layers.push({ mi, mat: matNames[mi], tex: name, size: Math.max(0.5, size) });
+      li++;
+    }
+    if (counts.filter((c) => c > 0).length > layers.length) notes.push(`${counts.filter((c) => c > 0).length - layers.length} small ground material(s) shown as the most common one (RoR's terrain takes ${MAX_LAYERS} layers).`);
+    // flat normal map (normal mapping is off, but each layer names one)
+    files.push({ path: `${base}-flat_n.dds`, data: encodeDDS({ w: 4, h: 4, rgba: new Uint8Array(64).map((_, i) => [128, 128, 255, 255][i % 4]) }), binary: true });
+    // blend maps: for each layer above the base, its share in each 2 m cell, softened, turned
+    // into RoR's one-after-another blending (layer i over everything below it)
+    const B = Math.min(2048, N);
+    log('Writing the blend maps…');
+    const share = layers.map(() => new Float32Array(B * B));
+    const slot = new Int16Array(256).fill(0);
+    layers.forEach((l, i) => { slot[l.mi] = i; });
+    const step = N / B;
+    for (let r = 0; r < B; r++) for (let c = 0; c < B; c++) {
+      // row r of the image is RoR Z: BeamNG y = N - (r + 0.5) * step
+      const y0 = Math.floor((B - 1 - r) * step), x0 = Math.floor(c * step);
+      let n = 0;
+      for (let dy = 0; dy < step; dy++) for (let dx = 0; dx < step; dx++) {
+        const y = Math.min(N - 1, y0 + dy), x = Math.min(N - 1, x0 + dx);
+        const l = layerAt(x, y); share[l < 255 ? slot[l] : 0][r * B + c]++; n++;
+      }
+      for (const s2 of share) s2[r * B + c] /= n;
+    }
+    // soften the edges (3x3 box)
+    for (const s2 of share) {
+      const t = new Float32Array(s2);
+      for (let r = 1; r < B - 1; r++) for (let c = 1; c < B - 1; c++) {
+        let a = 0; for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) a += t[(r + dr) * B + c + dc];
+        s2[r * B + c] = a / 9;
+      }
+    }
+    // sequential blending weights, packed 4 layers per RGBA image
+    const blendImgs = [];
+    const nBlend = layers.length - 1;
+    for (let k = 0; k < Math.ceil(nBlend / 4); k++) blendImgs.push(new Uint8Array(B * B * 4));
+    for (let i = 0; i < B * B; i++) {
+      let above = 0;
+      for (let L = layers.length - 1; L >= 1; L--) {
+        const w = share[L][i];
+        const b = above >= 0.999 ? 0 : Math.min(1, w / (1 - above));
+        above += w;
+        const img = blendImgs[Math.floor((L - 1) / 4)];
+        img[i * 4 + ((L - 1) % 4)] = Math.round(b * 255);
+      }
+    }
+    const pageLines = [`${base}.raw`, String(layers.length), '; worldSize, diffusespecular, normalheight, blendmap, blendmapmode, alpha'];
+    blendImgs.forEach((img, k) => files.push({ path: `${base}-blend${k}.dds`, data: rawDDS(B, B, img), binary: true }));
+    layers.forEach((l, i) => {
+      if (i === 0) pageLines.push(`${l.size}, ${l.tex}, ${base}-flat_n.dds`);
+      else pageLines.push(`${l.size}, ${l.tex}, ${base}-flat_n.dds, ${base}-blend${Math.floor((i - 1) / 4)}.dds, ${'RGBA'[(i - 1) % 4]}, 1`);
+    });
+    // ---- spawn point ----
+    const spawns = items.filter((o) => o.class === 'SpawnSphere' && Array.isArray(o.position));
+    let info = {};
+    const infoE = entries.find((e) => e.path.replace(/\\/g, '/').toLowerCase().endsWith(`levels/${lvlLow}/info.json`));
+    if (infoE) { try { info = parseJBeam(await readText(infoE), infoE.path); } catch (err) { /* keep defaults */ } }
+    const wantSpawn = Array.isArray(info.spawnPoints) && info.spawnPoints[0] ? String(info.spawnPoints[0].objectname || '') : '';
+    const sp = spawns.find((o) => o.name === wantSpawn) || spawns[0];
+    const toRoRPos = (p3) => [p3[0] - pos[0], p3[2] - pos[2], W - (p3[1] - pos[1])];
+    const start = sp ? toRoRPos(sp.position.map(Number)) : [W / 2, maxH, W / 2];
+    start[1] += 1;
+    if (spawns.length > 1) notes.push(`RoR starts you at "${(sp && sp.name) || 'spawn'}"; the map's other ${spawns.length - 1} spawn point(s) aren't used yet.`);
+    const title = String(info.title || lvl);
+    const guid = (() => { let h1 = 0x811c9dc5; for (const ch of lvl) { h1 ^= ch.charCodeAt(0); h1 = Math.imul(h1, 16777619) >>> 0; } const hx = (n) => (n >>> 0).toString(16).padStart(8, '0'); const h2 = Math.imul(h1 ^ 0x5bd1e995, 2654435761) >>> 0; return `${hx(h1)}-${hx(h2).slice(0, 4)}-4${hx(h2).slice(4, 7)}-8${hx(h1 ^ h2).slice(0, 3)}-${hx(h2 ^ 0x9e3779b9)}${hx(h1).slice(0, 4)}`; })();
+    files.push({ path: `${base}.raw`, data: raw, binary: true });
+    files.push({ path: `${base}-page-0-0.otc`, data: pageLines.join('\n') + '\n' });
+    files.push({ path: `${base}.otc`, data: [
+      `# ${title}: converted from BeamNG by jbeam2ror ${CONVERTER_VERSION}`,
+      'PagesX=0', 'PagesZ=0', `PageFileFormat=${base}-page-0-0.otc`,
+      `WorldSizeX=${W}`, `WorldSizeZ=${W}`, `WorldSizeY=${maxH}`, `PageSize=${M}`,
+      `Heightmap.0.0.raw.size=${M}`, 'Heightmap.0.0.raw.bpp=2',
+      `LayerBlendMapSize=${B}`, 'disableCaching=0', 'minBatchSize=33', 'maxBatchSize=65',
+      'LightmapEnabled=0', 'NormalMappingEnabled=0', 'SpecularMappingEnabled=0', 'ParallaxMappingEnabled=0',
+      'GlobalColourMapEnabled=0', 'ReceiveDynamicShadowsDepth=0', 'CompositeMapSize=2048', 'CompositeMapDistance=3000',
+      'SkirtSize=30', 'LightMapSize=1024', 'CastsDynamicShadows=0', 'MaxPixelError=3', '',
+    ].join('\n') });
+    files.push({ path: `${base}.tobj`, data: '// objects: not converted yet\n' });
+    files.push({ path: `${base}.terrn2`, data: [
+      '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1',
+      `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
+      'CategoryID = 129', 'Version = 2', `GUID = ${guid}`, '', '[Authors]', `terrain = ${String(info.authors || 'unknown').replace(/[\r\n]+/g, ' ')}`, 'conversion = jbeam2ror', '',
+      '[Objects]', `${base}.tobj=`, '',
+    ].join('\n') });
+    const report = { level: lvl, title, size: `${W} x ${W} m`, heights: `0-${maxH} m scale`, layers: layers.map((l) => `${l.mat} (${l.size} m tiles)`), start: sp ? sp.name : 'centre', notes };
+    return { files, report, fileBase: base };
+  }
+
+  const api = { convertMap, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
@@ -5488,6 +5703,35 @@ else root.J2R_SAMPLE = { buildSample };
       }
       msg.textContent = `Saved ${outs.length} files of at most 24 MB (${wanted.length} model/material files, ${(bytes.length / 1048576).toFixed(0)} MB in all). Upload all ${outs.length} to GitHub. If your browser asked whether to allow several downloads, allow it.`;
     } catch (err) { msg.textContent = `Couldn't save the model files: ${err.message}`; }
+  });
+
+  // BeamNG map -> RoR terrain (terrain heights, ground layers, spawn point)
+  $('mapBtn').addEventListener('click', async () => {
+    const msg = $('mapStatus'), out = $('mapReport');
+    const f = $('mapFile').files && $('mapFile').files[0];
+    out.innerHTML = '';
+    if (!f) { msg.textContent = 'Pick the map zip first.'; return; }
+    $('mapBtn').disabled = true;
+    try {
+      msg.textContent = 'Reading the zip…';
+      const entries = await J2R.openZip(f);
+      const r = await J2R.convertMap(entries, {}, (m) => { msg.textContent = m; });
+      msg.textContent = 'Packing…';
+      const bytes = await J2R.makeZipCompressed(r.files.map((x) => ({ path: x.path, data: x.data })));
+      const rep = r.report;
+      out.innerHTML = `<p style="margin:4px 0"><b>${esc(rep.title || rep.level)}</b> · ${esc(rep.size)} · spawn: ${esc(rep.start)} · converter ${esc(J2R.version)}</p>
+        <p style="margin:4px 0">Ground layers: ${rep.layers.map(esc).join(', ')}</p>
+        ${rep.notes && rep.notes.length ? `<ul style="margin:4px 0">${rep.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}`;
+      const btn = document.createElement('button');
+      btn.type = 'button'; btn.className = 'primary';
+      const name = `${r.fileBase}.zip`;
+      btn.textContent = `Save ${name} (${(bytes.length / 1048576).toFixed(1)} MB)`;
+      const note = document.createElement('span'); note.className = 'status';
+      btn.addEventListener('click', () => saveFile(name, bytes, note, 'put it in the Rigs of Rods mods folder'));
+      const row = document.createElement('div'); row.className = 'row'; row.append(btn, note); out.appendChild(row);
+      msg.textContent = 'Done.';
+    } catch (err) { msg.textContent = `Failed: ${err && err.message ? err.message : err}`; }
+    $('mapBtn').disabled = false;
   });
 
   // Any file into 24 MB parts for GitHub's web upload (read slice by slice: big files are fine).
