@@ -171,7 +171,7 @@ footer p { margin: 0 0 6px; }
     <details class="sheet" style="padding:12px 16px" open>
       <summary><b>Split a big file for GitHub</b> (any file: a map, a mod)</summary>
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
-        <p style="margin:0">GitHub's web upload takes files up to 25 MB. 1) Pick the file with the box below. 2) Click <b>Split into parts</b>. 3) Click each <b>Part</b> button to download it: numbered files of 24 MB (<span class="mono">name.zip.001</span>, <span class="mono">.002</span>, …). Upload all of them together; they are joined back into the original file afterwards.</p>
+        <p style="margin:0">GitHub's web upload takes files up to 25 MB. 1) Pick the file with the box below. 2) Click <b>Split into parts</b>. 3) Click each <b>Part</b> button to download it: numbered files of 24 MB (<span class="mono">name.zip.part01of13.zip</span>, …). Upload all of them together; they are joined back into the original file afterwards.</p>
         <div class="row"><input type="file" id="splitFile"><button type="button" class="primary" id="splitBtn">Split into parts</button><span class="status" id="splitStatus"></span></div>
         <div class="row" id="splitParts" style="flex-wrap:wrap;gap:6px"></div>
       </div>
@@ -5502,7 +5502,8 @@ else root.J2R_SAMPLE = { buildSample };
     if (n <= 1) { msg.textContent = `${(f.size / 1048576).toFixed(1)} MB: small enough to upload as it is.`; return; }
     msg.textContent = `${n} parts (${(f.size / 1048576).toFixed(0)} MB in all). Click each one to download it, then upload them all to GitHub together.`;
     for (let k = 0; k < n; k++) {
-      const name = `${f.name}.${String(k + 1).padStart(3, '0')}`;
+      // a normal .zip ending: the download service refuses unknown file types like .001
+      const name = `${f.name}.part${String(k + 1).padStart(2, '0')}of${String(n).padStart(2, '0')}.zip`;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.textContent = `Part ${k + 1} of ${n}`;
@@ -5515,7 +5516,8 @@ else root.J2R_SAMPLE = { buildSample };
           await saveFile(name, bytes, note, null);
           btn.textContent = /cancel/i.test(note.textContent) ? `Part ${k + 1} (cancelled, click again)` : `Part ${k + 1} ✓`;
           if (/cancel/i.test(note.textContent)) btn.disabled = false;
-        } catch (err) { btn.disabled = false; btn.textContent = `Part ${k + 1} (failed, click again)`; }
+          if (note.textContent && !/^Saved/.test(note.textContent)) msg.textContent = `Part ${k + 1}: ${note.textContent}`;
+        } catch (err) { btn.disabled = false; btn.textContent = `Part ${k + 1} (failed, click again)`; msg.textContent = `Part ${k + 1} failed: ${err && err.message ? err.message : err}`; }
       });
       list.appendChild(btn);
     }
@@ -5530,7 +5532,7 @@ else root.J2R_SAMPLE = { buildSample };
         catch (e) {
           if (e && e.code === 'declined') { msg.textContent = 'Download cancelled.'; return; }
           // e.g. too big for the download service: fall back to a plain browser download
-          msg.textContent = 'Saving through the browser instead…';
+          msg.textContent = `The download service said: ${(e && (e.message || e.code)) || e}. Saving through the browser instead…`;
           plainDownload(filename, bytes);
         }
         return;
