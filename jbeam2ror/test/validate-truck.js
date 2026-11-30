@@ -35,6 +35,7 @@ function validate(text) {
       if (parts.length < 4 || parts.slice(0, 3).some((x) => isNaN(+x)) || !parts.some((x) => /^source:\s*\w+/.test(x)) || !parts.some((x) => /^mode:\s*[xyz]-(rotation|offset)/.test(x))) errors.push(`line ${ln + 1}: bad add_animation`);
       return;
     }
+    if (/^antilockbrakes$/i.test(kw)) { if (!/^AntiLockBrakes\s+[\d.]+\s*,\s*[\d.]+/i.test(line)) errors.push(`line ${ln + 1}: bad AntiLockBrakes line`); return; }
     if (/^tractioncontrol$/i.test(kw)) { if (!/^TractionControl\s+[\d.]+\s*,\s*[\d.]+/i.test(line)) errors.push(`line ${ln + 1}: bad TractionControl line`); return; }
     if (/^[a-z]/i.test(line) && keywords.has(kw)) {
       if (kw === 'set_beam_defaults') {
