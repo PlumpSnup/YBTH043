@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v71';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v72';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4963,11 +4963,37 @@
     const M = N + 1; // 2^n + 1 points
     if ((N & (N - 1)) !== 0) notes.push(`The terrain is ${N} points wide (not a power of two); RoR may resample it.`);
     log('Writing the heightmap…');
-    const raw = new Uint8Array(M * M * 2), rdv = new DataView(raw.buffer);
+    const Hf = new Float32Array(M * M);
     for (let r = 0; r < M; r++) {
       const y = Math.max(0, Math.min(N - 1, N - r));
-      for (let c = 0; c < M; c++) rdv.setUint16(2 * (r * M + c), hAt(Math.min(N - 1, c), y), true);
+      for (let c = 0; c < M; c++) Hf[r * M + c] = hAt(Math.min(N - 1, c), y);
     }
+    // Each 1 m square is two triangles, and RoR's solid ground may split it along the other
+    // diagonal than the one drawn. On smooth ground that makes no difference; on a sharp
+    // little bump or pit the two can differ by a metre, and cars sink into what they see.
+    // Even out only those kinks until both diagonals agree within a few cm.
+    const unit = 65535 / maxH, tol = 0.04 * unit, big = 2 * unit, cap = 0.5 * unit;
+    const H0 = Float32Array.from(Hf);
+    const lim = (k) => { if (Hf[k] > H0[k] + cap) Hf[k] = H0[k] + cap; else if (Hf[k] < H0[k] - cap) Hf[k] = H0[k] - cap; };
+    let fixedSquares = 0;
+    for (let pass = 0; pass < 8; pass++) {
+      let worst = 0, n = 0;
+      for (let r = 0; r < M - 1; r++) for (let c = 0; c < M - 1; c++) {
+        const i = r * M + c;
+        const e = (Hf[i] + Hf[i + M + 1] - Hf[i + 1] - Hf[i + M]) / 2;
+        const ae = Math.abs(e);
+        if (ae <= tol || ae > big) continue; // real cliffs and steps are left alone
+        n++; if (ae > worst) worst = ae;
+        const d = e / 4;
+        Hf[i] -= d; Hf[i + M + 1] -= d; Hf[i + 1] += d; Hf[i + M] += d;
+        lim(i); lim(i + M + 1); lim(i + 1); lim(i + M);
+      }
+      if (pass === 0) fixedSquares = n;
+      if (!n) break;
+    }
+    if (fixedSquares) notes.push(`${fixedSquares} small sharp ground kinks evened out (by at most 0.5 m) so RoR's solid ground matches what it draws.`);
+    const raw = new Uint8Array(M * M * 2), rdv = new DataView(raw.buffer);
+    for (let i = 0; i < M * M; i++) rdv.setUint16(2 * i, Math.max(0, Math.min(65535, Math.round(Hf[i]))), true);
     // ---- ground textures ----
     const matNames = Array.isArray(tj.materials) ? tj.materials.map(String) : [];
     const counts = new Array(matNames.length).fill(0);
