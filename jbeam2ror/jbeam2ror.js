@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v73';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v74';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5534,8 +5534,8 @@
         placed++;
       }
       // ---- painted roads (DecalRoad): textured strips laid on the ground, no collision ----
-      // Lower renderPriority is drawn on top (lane lines over asphalt): each priority level gets
-      // more depth bias. Strips are grouped into 256 m tiles so RoR only draws the nearby ones.
+      // Lower renderPriority is drawn on top (lane lines over asphalt): each priority level
+      // sits a little higher. Strips are grouped into 256 m tiles so RoR only draws the nearby ones.
       let decalRoadsMade = 0, decalMissing = 0;
       if (decals.length && opts.decalRoads !== false) {
         const heightAt = (X, Z) => {
@@ -5545,8 +5545,9 @@
           return h / 65535 * maxH;
         };
         const prios = decals.map((o) => num(o.renderPriority, 10));
-        const maxPrio = Math.max(...prios);
-        const decalMats = new Map();
+        // lower renderPriority is drawn on top: each level sits a little higher (no depth bias,
+        // which also drew the strips over tyres and bumps in front of them)
+                const decalMats = new Map();
         const decalMaterial = async (bngName, prio) => {
           const key = `${String(bngName).toLowerCase()}|${prio}`;
           if (decalMats.has(key)) return decalMats.get(key);
@@ -5581,14 +5582,18 @@
           files.push({ path: tname, data: encodeDDS(img), binary: true });
           const name = `j2r/${base}/decal/${String(bngName).replace(/[^A-Za-z0-9_.-]+/g, '_')}-${prio}`;
           const col = factor.slice(0, 3).map((v) => Math.max(0, Math.min(1, +v || 0)).toFixed(3)).join(' ');
-          const bias = 2 + 2 * (maxPrio - prio);
           matText.push(`material ${name}`, '{', '\treceive_shadows on', '\ttechnique', '\t{', '\t\tpass', '\t\t{',
-            `\t\t\tambient ${col}`, `\t\t\tdiffuse ${col} 1`, '\t\t\tcull_hardware none', `\t\t\tdepth_bias ${bias} ${bias}`,
+            `\t\t\tambient ${col}`, `\t\t\tdiffuse ${col} 1`, '\t\t\tcull_hardware none',
             ...(alpha ? ['\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off'] : []),
             '\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${tname}`, '\t\t\t}', '\t\t}', '\t}', '}', '');
           decalMats.set(key, name);
           return name;
         };
+        const FINE = 0.5 * sq;
+        // stacking order among the roads that are drawn (those whose textures are in the mod)
+        const drawnSet = new Set();
+        for (let di = 0; di < decals.length; di++) if (await decalMaterial(decals[di].material, prios[di])) drawnSet.add(prios[di]);
+        const drawnRank = new Map([...drawnSet].sort((x, y) => y - x).map((v, i) => [v, i]));
         const TILE = 256, tiles = new Map();
         for (let di = 0; di < decals.length; di++) {
           const o = decals[di];
@@ -5600,11 +5605,11 @@
           for (const n of ns) { const q = P[P.length - 1]; if (!q || Math.hypot(n[0] - q[0], n[1] - q[1]) > 1e-3) P.push(n); }
           if (P.length < 2) continue;
           if (o.looped === true || o.looped === 1) P.push(P[0]);
-          // samples about every 2 m along a Catmull-Rom curve
+          // fine samples every ~0.5 m along a Catmull-Rom curve (the ground grid is 1 m)
           const S = [];
           for (let i = 0; i < P.length - 1; i++) {
             const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
-            const steps = Math.max(1, Math.min(64, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 3)));
+            const steps = Math.max(1, Math.min(800, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / FINE)));
             for (let s = i === 0 ? 0 : 1; s <= steps; s++) {
               const t = s / steps, t2 = t * t, t3 = t2 * t;
               const p = [0, 1, 2].map((k) => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3));
@@ -5613,6 +5618,11 @@
           }
           const texLen = num(o.textureLength, 5) > 0 ? num(o.textureLength, 5) : 5;
           const over = o.overObjects === true || o.overObjects === 1;
+          const lift = 0.02 + 0.006 * (drawnRank.get(prios[di]) || 0);
+          let maxW = 0;
+          for (const s of S) maxW = Math.max(maxW, s.w);
+          let KF = 1;
+          while (KF < Math.min(64, Math.ceil(maxW / FINE))) KF *= 2;
           let dist = 0, prev = null;
           const rows = [];
           for (let i = 0; i < S.length; i++) {
@@ -5622,41 +5632,76 @@
             const rx = ty, ry = -tx; // right of the direction of travel (BeamNG: x east, y north)
             if (prev) dist += Math.hypot(S[i].p[0] - prev[0], S[i].p[1] - prev[1]);
             prev = S[i].p;
-            const k = Math.max(1, Math.min(8, Math.ceil(S[i].w / 4)));
             const row = [];
-            for (let j = 0; j <= k; j++) {
-              const off = -S[i].w / 2 + S[i].w * j / k;
+            for (let j = 0; j <= KF; j++) {
+              const off = -S[i].w / 2 + S[i].w * j / KF;
               const bx = S[i].p[0] + rx * off, by = S[i].p[1] + ry * off;
               const X = bx - pos[0], Z = W - (by - pos[1]);
               let Y = heightAt(X, Z);
               if (over) Y = Math.max(Y, S[i].p[2] - pos[2]);
-              row.push({ X, Y: Y + 0.04, Z, u: j / k, v: dist / texLen, id: i * 16 + j });
+              row.push({ X, Y: Y + lift, Z, u: j / KF, v: dist / texLen });
             }
             rows.push(row);
           }
-          // the strip, row by row (rows can differ in vertex count when the width changes);
-          // vertices are shared between neighbouring pieces in the same tile
+          // Keep only as many rows and columns as the ground needs: a coarser strip must stay
+          // within 3 cm of the fine one everywhere, so it follows small bumps and dips.
+          const TOL = 0.03, HTOL = 0.15;
+          const colAt = (R, k, c) => { // the coarse row R (k columns) at fine column c
+            const f = c * k / KF, c0 = Math.min(k - 1, Math.floor(f)), t = f - c0;
+            const A = R[c0 * KF / k], B = R[(c0 + 1) * KF / k];
+            return { X: A.X + (B.X - A.X) * t, Y: A.Y + (B.Y - A.Y) * t, Z: A.Z + (B.Z - A.Z) * t };
+          };
+          const needK = rows.map((R) => {
+            for (let k = 1; k < KF; k *= 2) {
+              let ok = true;
+              for (let c = 0; c <= KF && ok; c++) if (Math.abs(colAt(R, k, c).Y - R[c].Y) > TOL) ok = false;
+              if (ok) return k;
+            }
+            return KF;
+          });
+          const fits = (i, j, k) => {
+            for (let m = i + 1; m < j; m++) {
+              const t = (m - i) / (j - i);
+              for (let c = 0; c <= KF; c++) {
+                const A = colAt(rows[i], k, c), B = colAt(rows[j], k, c), F = rows[m][c];
+                const X = A.X + (B.X - A.X) * t, Y = A.Y + (B.Y - A.Y) * t, Z = A.Z + (B.Z - A.Z) * t;
+                if (Math.abs(Y - F.Y) > TOL || Math.hypot(X - F.X, Z - F.Z) > HTOL) return false;
+              }
+            }
+            return true;
+          };
+          const segs = [];
+          for (let i = 0; i < rows.length - 1;) {
+            let best = i + 1, bestK = Math.max(needK[i], needK[i + 1]), k = bestK;
+            for (let j = i + 2; j < rows.length && j - i <= 24; j++) {
+              k = Math.max(k, needK[j]);
+              if (!fits(i, j, k)) break;
+              best = j; bestK = k;
+            }
+            segs.push([i, best, bestK]);
+            i = best;
+          }
+          // the strip; vertices are shared between neighbouring pieces in the same tile
           const vcache = new Map();
-          for (let i = 0; i < rows.length - 1; i++) {
-            const A = rows[i], B = rows[i + 1];
-            const cx = (A[0].X + A[A.length - 1].X) / 2, cz = (A[0].Z + A[A.length - 1].Z) / 2;
+          for (const [i, j, k] of segs) {
+            const A = rows[i], B = rows[j];
+            const cx = (A[0].X + A[KF].X) / 2, cz = (A[0].Z + A[KF].Z) / 2;
             const tk = `${Math.floor(cx / TILE)},${Math.floor(cz / TILE)}`;
             let tile = tiles.get(tk);
             if (!tile) { tile = { ox: Math.floor(cx / TILE) * TILE, oz: Math.floor(cz / TILE) * TILE, oy: 0, pos: [], uv: [], subs: new Map() }; tiles.set(tk, tile); }
             if (!tile.subs.has(mat)) tile.subs.set(mat, []);
             const idx = tile.subs.get(mat);
-            const vert = (q) => {
-              const ck = tk + '|' + q.id;
+            const vert = (r, c) => {
+              const ck = `${tk}|${r}|${c}`;
               let v = vcache.get(ck);
-              if (v === undefined) { tile.pos.push(q.X - tile.ox, -(q.Z - tile.oz), q.Y); tile.uv.push(q.u, q.v); v = tile.pos.length / 3 - 1; vcache.set(ck, v); }
+              if (v === undefined) { const q = rows[r][c]; tile.pos.push(q.X - tile.ox, -(q.Z - tile.oz), q.Y); tile.uv.push(q.u, q.v); v = tile.pos.length / 3 - 1; vcache.set(ck, v); }
               return v;
             };
-            const n = Math.max(A.length, B.length) - 1;
-            const at = (R, j) => R[Math.round(j * (R.length - 1) / n)];
-            for (let j = 0; j < n; j++) {
-              const a0 = vert(at(A, j)), a1 = vert(at(A, j + 1)), b0 = vert(at(B, j)), b1 = vert(at(B, j + 1));
+            const step = KF / k;
+            for (let c = 0; c < KF; c += step) {
+              const a0 = vert(i, c), a1 = vert(i, c + step), b0 = vert(j, c), b1 = vert(j, c + step);
               // faces up (+Y in RoR = +z in the mesh's own axes)
-              const ax = at(A, j), bx2 = at(B, j), ax1 = at(A, j + 1);
+              const ax = A[c], ax1 = A[c + step], bx2 = B[c];
               const crossY = (ax1.X - ax.X) * (bx2.Z - ax.Z) - (ax1.Z - ax.Z) * (bx2.X - ax.X);
               if (crossY < 0) idx.push(a0, a1, b1, a0, b1, b0); else idx.push(a0, b0, b1, a0, b1, a1);
             }
@@ -5664,6 +5709,7 @@
           decalRoadsMade++;
         }
         let ti = 0;
+        if (tiles.size) tobjLines.push('set_default_rendering_distance 800');
         for (const tile of tiles.values()) {
           const nV = tile.pos.length / 3;
           if (!nV) continue;
