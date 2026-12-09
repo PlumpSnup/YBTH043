@@ -169,7 +169,7 @@ footer p { margin: 0 0 6px; }
     </section>
 
     <details class="sheet" style="padding:12px 16px" open>
-      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures, objects and spawn point)</summary>
+      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures, objects, roads and spawn point)</summary>
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
         <p style="margin:0">Pick the map's zip (the one that goes in BeamNG's mods folder). You get a zip to put in Rigs of Rods' <span class="mono">Documents\My Games\Rigs of Rods\mods</span> folder; the map then shows up in the terrain list. Obstacles, ramps and buildings are converted as fixed, solid objects. Painted roads, trees and water are not converted yet.</p>
         <div class="row"><input type="file" id="mapFile" accept=".zip"><button type="button" class="primary" id="mapBtn">Convert map</button><span class="status" id="mapStatus"></span></div>
@@ -220,7 +220,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v72';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v73';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5117,6 +5117,72 @@ footer p { margin: 0 0 6px; }
     return { pos: Float64Array.from(P), nrm: new Float64Array(nV * 3).fill(0).map((_, i) => (i % 3 === 2 ? 1 : 0)), uv: new Float64Array(nV * 2), subs: [{ material: g.subs[0] ? g.subs[0].material : 'none', idx: out }] };
   }
   /** Angles (degrees) a, b, c with Q = Rx(a) * Ry(b) * Rz(c), Q a 3x3 rotation (rows). */
+  // BeamNG MeshRoad: a box (width x depth) swept along a smooth curve through the nodes
+  // [x, y, z, width, depth, nx, ny, nz]. Returns geometry in BeamNG axes relative to the
+  // first node, split into top / bottom / side parts.
+  function meshRoadGeometry(nodes, texLen) {
+    const ns = nodes.filter((n) => Array.isArray(n) && n.length >= 5).map((n) => n.map(Number));
+    const dedup = [];
+    for (const n of ns) { const q = dedup[dedup.length - 1]; if (!q || Math.hypot(n[0] - q[0], n[1] - q[1], n[2] - q[2]) > 1e-3) dedup.push(n); }
+    if (dedup.length < 2) return null;
+    const a0 = dedup[0].slice(0, 3);
+    const P = dedup.map((n) => [n[0] - a0[0], n[1] - a0[1], n[2] - a0[2]]);
+    const sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const add = (a, b, s) => [a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const unit = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
+    // samples along a Catmull-Rom curve, about every 2 m
+    const S = [];
+    for (let i = 0; i < P.length - 1; i++) {
+      const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
+      const len = Math.hypot(...sub(p2, p1));
+      const steps = Math.max(1, Math.min(48, Math.ceil(len / 2)));
+      for (let s = i === 0 ? 0 : 1; s <= steps; s++) {
+        const t = s / steps, t2 = t * t, t3 = t2 * t;
+        const p = [0, 1, 2].map((k) => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3));
+        const lerp = (k, d) => { const u = dedup[i][k], v = dedup[i + 1][k]; return (Number.isFinite(u) ? u : d) * (1 - t) + (Number.isFinite(v) ? v : d) * t; };
+        S.push({ p, w: Math.max(0.01, lerp(3, 5)), d: Math.max(0.01, lerp(4, 1)), n: unit([lerp(5, 0), lerp(6, 0), lerp(7, 1)]) });
+      }
+    }
+    let dist = 0;
+    for (let i = 0; i < S.length; i++) {
+      const a = S[Math.max(0, i - 1)].p, b = S[Math.min(S.length - 1, i + 1)].p;
+      const t = unit(sub(b, a));
+      if (i) dist += Math.hypot(...sub(S[i].p, S[i - 1].p));
+      const s = S[i];
+      let r = cross(t, s.n);
+      if (Math.hypot(...r) < 1e-6) r = [1, 0, 0];
+      r = unit(r);
+      s.t = t; s.r = r; s.v = dist / (texLen > 0 ? texLen : 5);
+      s.TL = add(s.p, r, -s.w / 2); s.TR = add(s.p, r, s.w / 2);
+      s.BL = add(s.TL, s.n, -s.d); s.BR = add(s.TR, s.n, -s.d);
+    }
+    const pos = [], nrm = [], uv = [], parts = { top: [], bottom: [], side: [] };
+    const quad = (part, q, uvs, out) => {
+      let nn = cross(sub(q[1], q[0]), sub(q[2], q[0]));
+      if (Math.hypot(...nn) < 1e-9) nn = cross(sub(q[2], q[0]), sub(q[3], q[0]));
+      let order = [0, 1, 2, 3];
+      if (dot(nn, out) < 0) { order = [0, 3, 2, 1]; nn = nn.map((v) => -v); }
+      nn = unit(nn);
+      const base = pos.length / 3;
+      for (const k of order) { pos.push(...q[k]); nrm.push(...nn); uv.push(...uvs[k]); }
+      parts[part].push(base, base + 1, base + 2, base, base + 2, base + 3);
+    };
+    for (let i = 0; i < S.length - 1; i++) {
+      const a = S[i], b = S[i + 1];
+      const up = unit(add(a.n, b.n, 1)), rt = unit(add(a.r, b.r, 1));
+      quad('top', [a.TL, a.TR, b.TR, b.TL], [[0, a.v], [1, a.v], [1, b.v], [0, b.v]], up);
+      quad('bottom', [a.BL, a.BR, b.BR, b.BL], [[0, a.v], [1, a.v], [1, b.v], [0, b.v]], up.map((v) => -v));
+      const dv = (s) => s.d / (texLen > 0 ? texLen : 5);
+      quad('side', [a.TR, a.BR, b.BR, b.TR], [[a.v, 0], [a.v, dv(a)], [b.v, dv(b)], [b.v, 0]], rt);
+      quad('side', [a.TL, a.BL, b.BL, b.TL], [[a.v, 0], [a.v, dv(a)], [b.v, dv(b)], [b.v, 0]], rt.map((v) => -v));
+    }
+    const f = S[0], l = S[S.length - 1];
+    quad('side', [f.TL, f.TR, f.BR, f.BL], [[0, 0], [1, 0], [1, 1], [0, 1]], f.t.map((v) => -v));
+    quad('side', [l.TL, l.TR, l.BR, l.BL], [[0, 0], [1, 0], [1, 1], [0, 1]], l.t);
+    return { anchor: a0, pos, nrm, uv, parts, length: dist };
+  }
   function eulerXYZ(Q) {
     const d = 180 / Math.PI;
     const sb = Math.max(-1, Math.min(1, Q[0][2]));
@@ -5383,7 +5449,12 @@ footer p { margin: 0 0 6px; }
     const tobjLines = ['// converted from BeamNG by jbeam2ror', 'set_default_rendering_distance 1500'];
     if (opts.objects !== false) await (async () => {
       const statics = items.filter((o) => o.class === 'TSStatic' && typeof o.shapeName === 'string');
-      if (!statics.length) return;
+      // hidden objects, or ones in a hidden group (e.g. a group of road templates), are left out
+      const groupOf = new Map(items.filter((o) => o.class === 'SimGroup' && o.name).map((o) => [o.name, o]));
+      const isHidden = (o) => { for (let g = o, n = 0; g && n < 50; g = groupOf.get(g.__parent), n++) if (g.hidden === true || g.hidden === 1 || g.hidden === '1') return true; return false; };
+      const roads = items.filter((o) => o.class === 'MeshRoad' && Array.isArray(o.nodes) && o.nodes.length >= 2 && !isHidden(o));
+      const decals = items.filter((o) => o.class === 'DecalRoad' && Array.isArray(o.nodes) && o.nodes.length >= 2 && !isHidden(o) && !/invisible/i.test(String(o.material || '')));
+      if (!statics.length && !roads.length && !decals.length) return;
       // materials: *.materials.json and old materials.cs, looked up by mapTo/name (any case)
       const omats = new Map();
       const addMat = (keyName, def, file) => { for (const n of [def.mapTo, def.name, keyName]) if (typeof n === 'string' && n && !omats.has(n.toLowerCase())) omats.set(n.toLowerCase(), { def, file }); };
@@ -5545,6 +5616,33 @@ footer p { margin: 0 0 6px; }
         if (wantCol) rec.maxScale = Math.max(rec.maxScale, Math.abs(sc[0]), Math.abs(sc[1]), Math.abs(sc[2]));
         insts.push({ rec, sc, Q, pos: [X, Y, Z], visible, collide: wantCol });
       }
+      // mesh roads (solid boxes swept along a curve): one model each, placed at their first node
+      let roadsMade = 0;
+      for (let i = 0; i < roads.length; i++) {
+        const o = roads[i];
+        const g = meshRoadGeometry(o.nodes, num(o.textureLength, 5));
+        if (!g) continue;
+        const X = g.anchor[0] - pos[0], Y = g.anchor[2] - pos[2], Z = W - (g.anchor[1] - pos[1]);
+        if (!(X > -200 && X < W + 200 && Z > -200 && Z < W + 200)) { outside++; continue; }
+        const subs = new Map();
+        for (const [part, mat] of [['top', o.topMaterial], ['bottom', o.bottomMaterial || o.topMaterial], ['side', o.sideMaterial || o.topMaterial]]) {
+          if (!g.parts[part].length) continue;
+          const m = await objMaterial(mat || 'meshroad');
+          if (!subs.has(m)) subs.set(m, []);
+          subs.get(m).push(...g.parts[part]);
+        }
+        const id = `${base}-road${i}`;
+        const vg = { pos: Float64Array.from(g.pos), nrm: Float64Array.from(g.nrm), uv: Float64Array.from(g.uv), subs: [...subs].map(([material, idx]) => ({ material, idx })) };
+        files.push({ path: `${id}.mesh`, data: writeOgreMesh(vg.pos, vg.nrm, vg.uv, vg.subs), binary: true });
+        let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (let k = 0; k < g.pos.length; k++) { lo[k % 3] = Math.min(lo[k % 3], g.pos[k]); hi[k % 3] = Math.max(hi[k % 3], g.pos[k]); }
+        const cg = { pos: vg.pos, nrm: vg.nrm, uv: vg.uv, subs: [{ material: hiddenMat, idx: [...g.parts.top, ...g.parts.bottom, ...g.parts.side] }] };
+        const rec = { id, key: `road|${i}`, mesh: `${id}.mesh`, col: `${id}-col.mesh`, cg, maxScale: 1, size: [0, 1, 2].map((k) => hi[k] - lo[k]) };
+        shapes.set(rec.key, rec);
+        insts.push({ rec, sc: [1, 1, 1], Q: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], pos: [X, Y, Z], visible: true, collide: true });
+        roadsMade++;
+      }
+      objectReport.meshRoads = roadsMade;
       // RoR files each collision triangle under every 2 m ground cell its bounding box covers:
       // a triangle kilometres long (invisible boundary walls) means millions of entries and a
       // load that never ends. Collision triangles are cut to at most ~12 m across, and each
@@ -5635,6 +5733,150 @@ footer p { margin: 0 0 6px; }
         tobjLines.push(`${it.pos.map(fmt).join(', ')}, ${eulerXYZ(it.Q).map(fmt).join(', ')}, ${oname}`);
         placed++;
       }
+      // ---- painted roads (DecalRoad): textured strips laid on the ground, no collision ----
+      // Lower renderPriority is drawn on top (lane lines over asphalt): each priority level gets
+      // more depth bias. Strips are grouped into 256 m tiles so RoR only draws the nearby ones.
+      let decalRoadsMade = 0, decalMissing = 0;
+      if (decals.length && opts.decalRoads !== false) {
+        const heightAt = (X, Z) => {
+          const c = Math.max(0, Math.min(M - 1.001, X / sq)), r = Math.max(0, Math.min(M - 1.001, Z / sq));
+          const c0 = Math.floor(c), r0 = Math.floor(r), fc = c - c0, fr = r - r0, i = r0 * M + c0;
+          const h = (Hf[i] * (1 - fc) + Hf[i + 1] * fc) * (1 - fr) + (Hf[i + M] * (1 - fc) + Hf[i + M + 1] * fc) * fr;
+          return h / 65535 * maxH;
+        };
+        const prios = decals.map((o) => num(o.renderPriority, 10));
+        const maxPrio = Math.max(...prios);
+        const decalMats = new Map();
+        const decalMaterial = async (bngName, prio) => {
+          const key = `${String(bngName).toLowerCase()}|${prio}`;
+          if (decalMats.has(key)) return decalMats.get(key);
+          decalMats.set(key, null);
+          const found = omats.get(String(bngName).toLowerCase());
+          if (!found) return null;
+          const s0 = (Array.isArray(found.def.Stages) ? found.def.Stages.filter(isDict) : [])[0] || {};
+          const colRef = s0.baseColorMap || s0.colorMap || s0.diffuseMap;
+          const colE = colRef ? findAnyTex(colRef, found.file) : null;
+          const opE = s0.opacityMap ? findAnyTex(s0.opacityMap, found.file) : null;
+          if (colRef && !colE) return null; // its texture is in BeamNG's own files
+          const factor = Array.isArray(s0.baseColorFactor) ? s0.baseColorFactor.map(Number) : Array.isArray(s0.diffuseColor) ? s0.diffuseColor.map(Number) : [1, 1, 1, 1];
+          const tryTex = async (e) => { try { return e ? await decodeTex(e, 1024) : null; } catch (err) { return null; } };
+          // a colour map RoR can't take (e.g. HDR BC6H) falls back to the detail map
+          let img = colE ? (await tryTex(colE)) || (await tryTex(s0.detailMap ? findAnyTex(s0.detailMap, found.file) : null)) : { w: 4, h: 4, rgba: new Uint8Array(64).fill(255) };
+          if (!img) return null;
+          img = { w: img.w, h: img.h, rgba: Uint8Array.from(img.rgba) };
+          const opF = num(s0.opacityFactor, 1);
+          let alpha = opF < 0.999;
+          if (opE) {
+            const op = await tryTex(opE);
+            if (op) {
+              alpha = true;
+              for (let y = 0; y < img.h; y++) for (let x = 0; x < img.w; x++) {
+                const sx = Math.min(op.w - 1, Math.floor(x * op.w / img.w)), sy = Math.min(op.h - 1, Math.floor(y * op.h / img.h));
+                img.rgba[(y * img.w + x) * 4 + 3] = Math.round(op.rgba[(sy * op.w + sx) * 4] * opF);
+              }
+            }
+          } else if (opF < 0.999) for (let i = 3; i < img.rgba.length; i += 4) img.rgba[i] = Math.round(img.rgba[i] * opF);
+          else for (let i = 3; i < img.rgba.length; i += 4) if (img.rgba[i] < 250) { alpha = true; break; }
+          const tname = `${base}-decal${decalMats.size}.dds`;
+          files.push({ path: tname, data: encodeDDS(img), binary: true });
+          const name = `j2r/${base}/decal/${String(bngName).replace(/[^A-Za-z0-9_.-]+/g, '_')}-${prio}`;
+          const col = factor.slice(0, 3).map((v) => Math.max(0, Math.min(1, +v || 0)).toFixed(3)).join(' ');
+          const bias = 2 + 2 * (maxPrio - prio);
+          matText.push(`material ${name}`, '{', '\treceive_shadows on', '\ttechnique', '\t{', '\t\tpass', '\t\t{',
+            `\t\t\tambient ${col}`, `\t\t\tdiffuse ${col} 1`, '\t\t\tcull_hardware none', `\t\t\tdepth_bias ${bias} ${bias}`,
+            ...(alpha ? ['\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off'] : []),
+            '\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${tname}`, '\t\t\t}', '\t\t}', '\t}', '}', '');
+          decalMats.set(key, name);
+          return name;
+        };
+        const TILE = 256, tiles = new Map();
+        for (let di = 0; di < decals.length; di++) {
+          const o = decals[di];
+          if (di % 50 === 0) log(`Painted roads: ${di} of ${decals.length}…`);
+          const mat = await decalMaterial(o.material, prios[di]);
+          if (!mat) { decalMissing++; continue; }
+          const ns = o.nodes.filter((n) => Array.isArray(n) && n.length >= 4).map((n) => n.map(Number));
+          const P = [];
+          for (const n of ns) { const q = P[P.length - 1]; if (!q || Math.hypot(n[0] - q[0], n[1] - q[1]) > 1e-3) P.push(n); }
+          if (P.length < 2) continue;
+          if (o.looped === true || o.looped === 1) P.push(P[0]);
+          // samples about every 2 m along a Catmull-Rom curve
+          const S = [];
+          for (let i = 0; i < P.length - 1; i++) {
+            const p0 = P[Math.max(0, i - 1)], p1 = P[i], p2 = P[i + 1], p3 = P[Math.min(P.length - 1, i + 2)];
+            const steps = Math.max(1, Math.min(64, Math.ceil(Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) / 3)));
+            for (let s = i === 0 ? 0 : 1; s <= steps; s++) {
+              const t = s / steps, t2 = t * t, t3 = t2 * t;
+              const p = [0, 1, 2].map((k) => 0.5 * (2 * p1[k] + (-p0[k] + p2[k]) * t + (2 * p0[k] - 5 * p1[k] + 4 * p2[k] - p3[k]) * t2 + (-p0[k] + 3 * p1[k] - 3 * p2[k] + p3[k]) * t3));
+              S.push({ p, w: Math.max(0.05, p1[3] * (1 - t) + p2[3] * t) });
+            }
+          }
+          const texLen = num(o.textureLength, 5) > 0 ? num(o.textureLength, 5) : 5;
+          const over = o.overObjects === true || o.overObjects === 1;
+          let dist = 0, prev = null;
+          const rows = [];
+          for (let i = 0; i < S.length; i++) {
+            const a = S[Math.max(0, i - 1)].p, b = S[Math.min(S.length - 1, i + 1)].p;
+            let tx = b[0] - a[0], ty = b[1] - a[1];
+            const tl = Math.hypot(tx, ty) || 1; tx /= tl; ty /= tl;
+            const rx = ty, ry = -tx; // right of the direction of travel (BeamNG: x east, y north)
+            if (prev) dist += Math.hypot(S[i].p[0] - prev[0], S[i].p[1] - prev[1]);
+            prev = S[i].p;
+            const k = Math.max(1, Math.min(8, Math.ceil(S[i].w / 4)));
+            const row = [];
+            for (let j = 0; j <= k; j++) {
+              const off = -S[i].w / 2 + S[i].w * j / k;
+              const bx = S[i].p[0] + rx * off, by = S[i].p[1] + ry * off;
+              const X = bx - pos[0], Z = W - (by - pos[1]);
+              let Y = heightAt(X, Z);
+              if (over) Y = Math.max(Y, S[i].p[2] - pos[2]);
+              row.push({ X, Y: Y + 0.04, Z, u: j / k, v: dist / texLen, id: i * 16 + j });
+            }
+            rows.push(row);
+          }
+          // the strip, row by row (rows can differ in vertex count when the width changes);
+          // vertices are shared between neighbouring pieces in the same tile
+          const vcache = new Map();
+          for (let i = 0; i < rows.length - 1; i++) {
+            const A = rows[i], B = rows[i + 1];
+            const cx = (A[0].X + A[A.length - 1].X) / 2, cz = (A[0].Z + A[A.length - 1].Z) / 2;
+            const tk = `${Math.floor(cx / TILE)},${Math.floor(cz / TILE)}`;
+            let tile = tiles.get(tk);
+            if (!tile) { tile = { ox: Math.floor(cx / TILE) * TILE, oz: Math.floor(cz / TILE) * TILE, oy: 0, pos: [], uv: [], subs: new Map() }; tiles.set(tk, tile); }
+            if (!tile.subs.has(mat)) tile.subs.set(mat, []);
+            const idx = tile.subs.get(mat);
+            const vert = (q) => {
+              const ck = tk + '|' + q.id;
+              let v = vcache.get(ck);
+              if (v === undefined) { tile.pos.push(q.X - tile.ox, -(q.Z - tile.oz), q.Y); tile.uv.push(q.u, q.v); v = tile.pos.length / 3 - 1; vcache.set(ck, v); }
+              return v;
+            };
+            const n = Math.max(A.length, B.length) - 1;
+            const at = (R, j) => R[Math.round(j * (R.length - 1) / n)];
+            for (let j = 0; j < n; j++) {
+              const a0 = vert(at(A, j)), a1 = vert(at(A, j + 1)), b0 = vert(at(B, j)), b1 = vert(at(B, j + 1));
+              // faces up (+Y in RoR = +z in the mesh's own axes)
+              const ax = at(A, j), bx2 = at(B, j), ax1 = at(A, j + 1);
+              const crossY = (ax1.X - ax.X) * (bx2.Z - ax.Z) - (ax1.Z - ax.Z) * (bx2.X - ax.X);
+              if (crossY < 0) idx.push(a0, a1, b1, a0, b1, b0); else idx.push(a0, b0, b1, a0, b1, a1);
+            }
+          }
+          decalRoadsMade++;
+        }
+        let ti = 0;
+        for (const tile of tiles.values()) {
+          const nV = tile.pos.length / 3;
+          if (!nV) continue;
+          const nrm = new Float64Array(nV * 3);
+          for (let v = 0; v < nV; v++) nrm[v * 3 + 2] = 1;
+          const id = `${base}-paint${ti++}`;
+          files.push({ path: `${id}.mesh`, data: writeOgreMesh(Float64Array.from(tile.pos), nrm, Float64Array.from(tile.uv), [...tile.subs].map(([material, idx]) => ({ material, idx }))), binary: true });
+          files.push({ path: `${id}.odef`, data: [`${id}.mesh`, '1, 1, 1', 'nocast', 'end', ''].join('\n') });
+          tobjLines.push(`${tile.ox}, 0, ${tile.oz}, 0, 0, 0, ${id}`);
+        }
+        objectReport.paintedRoads = decalRoadsMade;
+        if (decalMissing) notes.push(`${decalMissing} painted road(s) left out: their textures are in BeamNG's own game files, not in the mod.`);
+      }
       objectReport.gridEntries = gridEntries;
       if (outside) notes.push(`${outside} object(s) placed outside the map left out.`);
       if (noCol) notes.push(`${noCol} very large object(s) (e.g. long boundary walls) kept without collision (RoR's collision grid can't take them).`);
@@ -5654,7 +5896,7 @@ footer p { margin: 0 0 6px; }
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, _orientCollision: orientCollision, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _orientCollision: orientCollision, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _meshRoadGeometry: meshRoadGeometry, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
@@ -6226,6 +6468,7 @@ else root.J2R_SAMPLE = { buildSample };
       out.innerHTML = `<p style="margin:4px 0"><b>${esc(rep.title || rep.level)}</b> · ${esc(rep.size)} · spawn: ${esc(rep.start)} · converter ${esc(J2R.version)}</p>
         <p style="margin:4px 0">Ground layers: ${rep.layers.map(esc).join(', ')}</p>
         ${rep.objects && rep.objects.placed ? `<p style="margin:4px 0">Objects: ${rep.objects.placed} placed (${rep.objects.models} models), fixed and solid</p>` : ''}
+        ${rep.objects && (rep.objects.meshRoads || rep.objects.paintedRoads) ? `<p style="margin:4px 0">Roads: ${rep.objects.meshRoads || 0} solid mesh road(s), ${rep.objects.paintedRoads || 0} painted road(s)</p>` : ''}
         ${rep.notes && rep.notes.length ? `<ul style="margin:4px 0">${rep.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}`;
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'primary';
