@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v77';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v78';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4771,8 +4771,8 @@
       }
       return v / w;
     };
-    const pal = { fir: [[28, 52, 30], [62, 92, 48]], tropical: [[40, 80, 32], [110, 150, 60]], bush: [[70, 84, 44], [120, 128, 72]], dry: [[96, 88, 58], [150, 136, 96]], dead: [[70, 56, 40], [120, 100, 74]], bark: [[52, 40, 32], [104, 86, 70]], barkLight: [[90, 80, 66], [150, 138, 118]] }[kind] || [[60, 90, 50], [100, 130, 80]];
-    const leafy = kind !== 'bark' && kind !== 'barkLight';
+    const pal = { water: [[40, 70, 95], [120, 160, 185]], lava: [[180, 30, 0], [255, 170, 40]], fir: [[28, 52, 30], [62, 92, 48]], tropical: [[40, 80, 32], [110, 150, 60]], bush: [[70, 84, 44], [120, 128, 72]], dry: [[96, 88, 58], [150, 136, 96]], dead: [[70, 56, 40], [120, 100, 74]], bark: [[52, 40, 32], [104, 86, 70]], barkLight: [[90, 80, 66], [150, 138, 118]] }[kind] || [[60, 90, 50], [100, 130, 80]];
+    const leafy = !/^(bark|barkLight|water|lava)$/.test(kind);
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
       const o = (y * N + x) * 4;
       const t = leafy ? noise(x, y, 1, 1) : noise(x, y, 2, 0.25);
@@ -5260,7 +5260,7 @@
     const toRoRPos = (p3) => [p3[0] - pos[0], p3[2] - pos[2], W - (p3[1] - pos[1])];
     const start = sp ? toRoRPos(sp.position.map(Number)) : [W / 2, maxH, W / 2];
     start[1] += 1;
-    if (spawns.length > 1) notes.push(`RoR starts you at "${(sp && sp.name) || 'spawn'}"; the map's other ${spawns.length - 1} spawn point(s) aren't used yet.`);
+    if (spawns.length > 1) notes.push(`RoR starts you at "${(sp && sp.name) || 'spawn'}"; all ${spawns.length} spawn points are teleport destinations (RoR's teleport / map screen).`);
     const title = String(info.title || lvl);
     const guid = (() => { let h1 = 0x811c9dc5; for (const ch of lvl) { h1 ^= ch.charCodeAt(0); h1 = Math.imul(h1, 16777619) >>> 0; } const hx = (n) => (n >>> 0).toString(16).padStart(8, '0'); const h2 = Math.imul(h1 ^ 0x5bd1e995, 2654435761) >>> 0; return `${hx(h1)}-${hx(h2).slice(0, 4)}-4${hx(h2).slice(4, 7)}-8${hx(h1 ^ h2).slice(0, 3)}-${hx(h2 ^ 0x9e3779b9)}${hx(h1).slice(0, 4)}`; })();
     files.push({ path: `${base}.raw`, data: raw, binary: true });
@@ -5496,6 +5496,50 @@
         roadsMade++;
       }
       objectReport.meshRoads = roadsMade;
+      // ---- rivers: a moving see-through surface (RoR's only real water is one sea level for the
+      // whole map, so they have no water physics); lava pools glow ----
+      let riversMade = 0;
+      const riverTex = new Map();
+      for (const [i, o] of items.filter((x) => x.class === 'River' && Array.isArray(x.nodes) && x.nodes.length >= 2 && !isHidden(x)).entries()) {
+        const lava = /lava/i.test(`${o.rippleTex || ''} ${o.foamTex || ''} ${o.name || ''}`);
+        const ns = o.nodes.map((n) => (Array.isArray(n) ? n.map(Number) : n));
+        const g = meshRoadGeometry(ns, 20);
+        if (!g || !g.parts.top.length) continue;
+        const X = g.anchor[0] - pos[0], Y = g.anchor[2] - pos[2], Z = W - (g.anchor[1] - pos[1]);
+        if (!(X > -200 && X < W + 200 && Z > -200 && Z < W + 200)) continue;
+        // one completely under the ground (pools under lava models) would never be seen
+        let above = 0;
+        for (let k = 0; k < g.pos.length; k += 3) {
+          const gx = Math.round(g.pos[k] + g.anchor[0] - pos[0]), gy = Math.round(g.pos[k + 1] + g.anchor[1] - pos[1]);
+          if (gx < 0 || gy < 0 || gx >= N || gy >= N || g.pos[k + 2] + g.anchor[2] - pos[2] > hAt(gx, gy) / 65535 * maxH) above++;
+        }
+        if (!above) continue;
+        const kind = lava ? 'lava' : 'water';
+        let tname = riverTex.get(kind);
+        if (!tname) {
+          tname = `${base}-${kind}.dds`;
+          let img = null;
+          if (lava) { const t = findTex(o.rippleTex); if (t) { try { img = await decodeTex(t, 1024); } catch (err) { img = null; } } }
+          if (!img) img = fakeFoliage(kind);
+          files.push({ path: tname, data: encodeDDS(img), binary: true });
+          riverTex.set(kind, tname);
+        }
+        const mname = `j2r/${base}/river${i}`;
+        matText.push(`material ${mname}`, '{', '\ttechnique', '\t{', '\t\tpass', '\t\t{',
+          ...(lava ? ['\t\t\tlighting off'] : ['\t\t\tambient 1 1 1', '\t\t\tdiffuse 1 1 1 0.75', '\t\t\tspecular 0.6 0.6 0.6 1 60', '\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off']),
+          '\t\t\tcull_hardware none', '\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${tname}`, `\t\t\t\tscroll_anim 0 ${lava ? 0.01 : 0.08}`,
+'\t\t\t}', '\t\t}', '\t}', '}', '');
+        const id = `${base}-river${i}`;
+        files.push({ path: `${id}.mesh`, data: writeOgreMesh(Float64Array.from(g.pos), Float64Array.from(g.nrm), Float64Array.from(g.uv), [{ material: mname, idx: g.parts.top }]), binary: true });
+        let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+        for (let k = 0; k < g.pos.length; k++) { lo[k % 3] = Math.min(lo[k % 3], g.pos[k]); hi[k % 3] = Math.max(hi[k % 3], g.pos[k]); }
+        const rec = { id, key: `river|${i}`, mesh: `${id}.mesh`, size: [0, 1, 2].map((k) => hi[k] - lo[k]) };
+        shapes.set(rec.key, rec);
+        insts.push({ rec, sc: [1, 1, 1], Q: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], pos: [X, Y, Z], visible: true, collide: false });
+        riversMade++;
+      }
+      objectReport.rivers = riversMade;
+      if (riversMade) notes.push(`${riversMade} river(s)/lava pool(s) shown as a moving surface only: RoR's water is one sea level for the whole map, so cars don't float or slow down in them.`);
       // ---- forest (trees, bushes, cacti, rocks) ----
       // Trees and bushes go to RoR's paged trees (batched nearby, flat pictures far away: the
       // cheapest way RoR draws thousands of them), one 'trees' line per model with a 2 m map of
@@ -6043,6 +6087,8 @@
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
       'CategoryID = 129', 'Version = 2', `GUID = ${guid}`, '', '[Authors]', `terrain = ${String(info.authors || 'unknown').replace(/[\r\n]+/g, ' ')}`, 'conversion = jbeam2ror', '',
       '[Objects]', `${base}.tobj=`, '',
+      // every spawn point is a teleport destination (RoR's map can only start you at one)
+      ...(spawns.length > 1 ? ['[Teleport]', ...spawns.flatMap((o, k) => { const q = toRoRPos(o.position.map(Number)); return [`Telepoint${k + 1}/Position = ${q[0].toFixed(2)}, ${(q[1] + 1).toFixed(2)}, ${q[2].toFixed(2)}`, `Telepoint${k + 1}/Name = ${String(o.name || `Spawn ${k + 1}`).replace(/^Spawn_/i, '').replace(/[\r\n=]+/g, ' ')}`]; }), ''] : []),
     ].join('\n') });
     const report = { level: lvl, title, size: `${W} x ${W} m`, heights: `0-${maxH} m scale`, layers: layers.map((l) => `${l.mat} (${l.size} m tiles)`), start: sp ? sp.name : 'centre', objects: objectReport, notes };
     return { files, report, fileBase: base };
