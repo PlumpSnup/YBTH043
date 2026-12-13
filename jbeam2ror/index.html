@@ -180,6 +180,11 @@ footer p { margin: 0 0 6px; }
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
         <p style="margin:0">Pick the map's zip (the one that goes in BeamNG's mods folder). You get a zip to put in Rigs of Rods' <span class="mono">Documents\My Games\Rigs of Rods\mods</span> folder; the map then shows up in the terrain list. Obstacles, ramps and buildings are converted as fixed, solid objects. Painted roads, trees and water are not converted yet.</p>
         <div class="row"><input type="file" id="mapFile" accept=".zip"><button type="button" class="primary" id="mapBtn">Convert map</button><span class="status" id="mapStatus"></span></div>
+        <div class="row" style="gap:14px;flex-wrap:wrap"><span>Include:</span>
+          <label><input type="checkbox" id="mapTrees" checked> trees and bushes</label>
+          <label><input type="checkbox" id="mapRocks" checked> rocks</label>
+          <label><input type="checkbox" id="mapPaint" checked> painted roads</label>
+          <span class="status">untick to speed RoR up on slower computers</span></div>
         <div id="mapReport" style="font-size:13px"></div>
       </div>
     </details>
@@ -555,7 +560,7 @@ footer p { margin: 0 0 6px; }
     try {
       msg.textContent = 'Reading the zip…';
       const entries = await J2R.openZip(f);
-      const r = await J2R.convertMap(entries, {}, (m) => { msg.textContent = m; });
+      const r = await J2R.convertMap(entries, { trees: document.getElementById('mapTrees').checked, rocks: document.getElementById('mapRocks').checked, decalRoads: document.getElementById('mapPaint').checked }, (m) => { msg.textContent = m; });
       msg.textContent = 'Packing…';
       const bytes = await J2R.makeZipCompressed(r.files.map((x) => ({ path: x.path, data: x.data })));
       const rep = r.report;

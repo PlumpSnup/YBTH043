@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v76';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v77';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5273,7 +5273,7 @@
       `LayerBlendMapSize=${B}`, 'disableCaching=1', 'minBatchSize=33', 'maxBatchSize=65',
       'LightmapEnabled=0', 'NormalMappingEnabled=1', 'SpecularMappingEnabled=1', 'ParallaxMappingEnabled=0',
       'GlobalColourMapEnabled=0', 'ReceiveDynamicShadowsDepth=0', 'CompositeMapSize=2048', 'CompositeMapDistance=3000',
-      'SkirtSize=30', 'LightMapSize=1024', 'CastsDynamicShadows=0', 'MaxPixelError=1', '',
+      'SkirtSize=30', 'LightMapSize=1024', 'CastsDynamicShadows=0', 'MaxPixelError=2', '',
     ].join('\n') });
     // ---- objects (TSStatic): fixed, solid RoR objects (.odef) with mesh collision ----
     const objectReport = {};
@@ -5576,14 +5576,22 @@
           const X = p[0] - pos[0], Z = W - (p[1] - pos[1]);
           if (!(X >= 0 && X < W && Z >= 0 && Z < W)) continue;
           if (isRock(fi.type, def)) {
+            if (opts.rocks === false) continue;
             const tk = `${Math.floor(X / RT)},${Math.floor(Z / RT)}`;
             if (!rockTiles.has(tk)) rockTiles.set(tk, { ox: Math.floor(X / RT) * RT, oz: Math.floor(Z / RT) * RT, list: [] });
             rockTiles.get(tk).list.push({ def, p, sc, r: Array.isArray(fi.rotationMatrix) && fi.rotationMatrix.length >= 9 ? fi.rotationMatrix.map(Number) : [1, 0, 0, 0, 1, 0, 0, 0, 1] });
             continue;
           }
-          const key = def.shapeFile.toLowerCase();
-          if (!groups.has(key)) groups.set(key, { def, cells: new Set(), smin: Infinity, smax: -Infinity, collide: !/shrub|bush|grass|fern|flower|plant|weed/i.test(fi.type + ' ' + def.shapeFile) && def.collidable !== false });
+          // every kind is its own set of pages, batches and distant pictures in RoR (42 kinds were
+          // thousands of draw calls, ~15 fps): similar kinds (fir_a..d, Cactus1..9) become one
+          // family drawn with its most common model
+          let key = fi.type.toLowerCase().replace(/\d+$/, '').replace(/_[a-z]$/, '').replace(/_\d*$/, '');
+          if (/^tro_tree/.test(key)) key = /filler|tiny|small|bush/.test(key) ? 'tro_small' : 'tro_big';
+          if (opts.trees === false) continue;
+          if (!groups.has(key)) groups.set(key, { def, models: new Map(), cells: new Set(), smin: Infinity, smax: -Infinity, collide: !/shrub|bush|grass|fern|flower|plant|weed/i.test(fi.type + ' ' + def.shapeFile) && def.collidable !== false });
           const gr = groups.get(key);
+          const mk = def.shapeFile.toLowerCase();
+          gr.models.set(mk, { def, n: ((gr.models.get(mk) || {}).n || 0) + 1 });
           gr.cells.add(Math.floor(Z / G) * Math.ceil(W / G) + Math.floor(X / G));
           gr.smin = Math.min(gr.smin, sc); gr.smax = Math.max(gr.smax, sc);
         }
@@ -5593,9 +5601,10 @@
         for (const [key, gr] of groups) {
           if (gi % 4 === 0) log(`Trees: ${gi} of ${groups.size} kinds…`);
           gi++;
+          gr.def = [...gr.models.values()].sort((a, b) => b.n - a.n)[0].def;
           const d = await loadDae(gr.def.shapeFile);
           if (!d || !d.levels.length) { missingForest += gr.cells.size; continue; }
-          const lod = pickLod(d, 1500);
+          const lod = pickLod(d, 800);
           const vg = await merge(lod.geo, objMaterial);
           if (!vg) continue;
           const yup = (a) => { const o = new Float64Array(a.length); for (let i = 0; i < a.length; i += 3) { o[i] = a[i]; o[i + 1] = a[i + 2]; o[i + 2] = -a[i + 1]; } return o; };
@@ -5630,7 +5639,7 @@
             files.push({ path: col, data: writeOgreMesh(Float64Array.from(P), Float64Array.from(Nn), Float64Array.from(T), [{ material: hiddenMat, idx }]), binary: true });
           }
           const s0 = Number.isFinite(gr.smin) ? gr.smin : 1, s1 = Number.isFinite(gr.smax) ? gr.smax : 1;
-          treeLines.push(`trees 0, 360, ${+s0.toFixed(3)}, ${+s1.toFixed(3)}, 1, 120, 1000, ${id}.mesh none ${id}-where.png ${G}${col ? ' ' + col : ''}`);
+          treeLines.push(`trees 0, 360, ${+s0.toFixed(3)}, ${+s1.toFixed(3)}, 1, 80, 500, ${id}.mesh none ${id}-where.png ${G}${col ? ' ' + col : ''}`);
           forestReport.trees += gr.cells.size; forestReport.kinds++;
         }
         // rocks: merged per tile into ordinary fixed objects with collision
@@ -5682,7 +5691,7 @@
           insts.push({ rec, sc: [1, 1, 1], Q: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], pos: [tile.ox, 0, tile.oz], visible: true, collide: !!cg, dist: 600 });
         }
         if (missingForest) notes.push(`${missingForest} tree(s)/rock(s) left out: their models aren't in the mod.`);
-        if (forestReport.trees) notes.push(`Trees are placed within about ${(G * 0.71).toFixed(1)} m of where they stand in BeamNG, turned and sized at random within each kind's range (RoR's paged trees work that way).`);
+        if (forestReport.trees) notes.push(`Trees are placed within about ${(G * 0.71).toFixed(1)} m of where they stand in BeamNG; similar kinds share one model (${forestReport.kinds} families, for speed), turned and sized at random (RoR's paged trees work that way).`);
       }
       objectReport.trees = forestReport.trees; objectReport.rocks = forestReport.rocks;
       // RoR files each collision triangle under every 2 m ground cell its bounding box covers:
