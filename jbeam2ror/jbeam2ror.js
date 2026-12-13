@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v75';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v76';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4752,6 +4752,37 @@
   // ===========================================================================
   /** Uncompressed 32-bit DDS (exact values, e.g. for terrain blend maps). */
   // RGBA PNG (zlib stream = 2-byte header + raw deflate + Adler-32)
+  // a made-up 256x256 texture: bark streaks, or leafy clumps with see-through gaps (alpha)
+  function fakeFoliage(kind) {
+    const N = 256, out = new Uint8Array(N * N * 4);
+    let seed = 1234567;
+    const rnd = () => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return seed / 4294967296; };
+    const grid = (n) => { const g = new Float32Array(n * n); for (let i = 0; i < g.length; i++) g[i] = rnd(); return g; };
+    const octs = [4, 8, 16, 32, 64].map((n) => ({ n, g: grid(n) }));
+    const noise = (x, y, sx, sy) => { // tiling value noise, 0..1
+      let v = 0, w = 0, amp = 1;
+      for (const { n, g } of octs) {
+        const fx = (x / N) * n * sx, fy = (y / N) * n * sy;
+        const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+        const at = (i, j) => g[(((j % n) + n) % n) * n + (((i % n) + n) % n)];
+        const sm = (t) => t * t * (3 - 2 * t);
+        const a = at(x0, y0) + (at(x0 + 1, y0) - at(x0, y0)) * sm(tx), b = at(x0, y0 + 1) + (at(x0 + 1, y0 + 1) - at(x0, y0 + 1)) * sm(tx);
+        v += (a + (b - a) * sm(ty)) * amp; w += amp; amp *= 0.55;
+      }
+      return v / w;
+    };
+    const pal = { fir: [[28, 52, 30], [62, 92, 48]], tropical: [[40, 80, 32], [110, 150, 60]], bush: [[70, 84, 44], [120, 128, 72]], dry: [[96, 88, 58], [150, 136, 96]], dead: [[70, 56, 40], [120, 100, 74]], bark: [[52, 40, 32], [104, 86, 70]], barkLight: [[90, 80, 66], [150, 138, 118]] }[kind] || [[60, 90, 50], [100, 130, 80]];
+    const leafy = kind !== 'bark' && kind !== 'barkLight';
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
+      const o = (y * N + x) * 4;
+      const t = leafy ? noise(x, y, 1, 1) : noise(x, y, 2, 0.25);
+      const d = leafy ? noise(x + 97, y + 31, 4, 4) : noise(x, y, 8, 0.5);
+      const f = Math.max(0, Math.min(1, 0.15 + 0.85 * (0.6 * d + 0.4 * t)));
+      for (let c = 0; c < 3; c++) out[o + c] = Math.round(pal[0][c] + (pal[1][c] - pal[0][c]) * f);
+      out[o + 3] = leafy ? (0.75 * d + 0.25 * t > 0.47 ? 255 : 0) : 255;
+    }
+    return { w: N, h: N, rgba: out };
+  }
   async function encodePNG(w, h, rgba) {
     const rowLen = w * 4 + 1, raw = new Uint8Array(rowLen * h);
     for (let y = 0; y < h; y++) { raw[y * rowLen] = 0; raw.set(rgba.subarray(y * w * 4, (y + 1) * w * 4), y * rowLen + 1); }
@@ -5247,6 +5278,7 @@
     // ---- objects (TSStatic): fixed, solid RoR objects (.odef) with mesh collision ----
     const objectReport = {};
     const tobjLines = ['// converted from BeamNG by jbeam2ror', 'set_default_rendering_distance 1500'];
+    const treeLines = [];
     if (opts.objects !== false) await (async () => {
       const statics = items.filter((o) => o.class === 'TSStatic' && typeof o.shapeName === 'string');
       // hidden objects, or ones in a hidden group (e.g. a group of road templates), are left out
@@ -5254,7 +5286,7 @@
       const isHidden = (o) => { for (let g = o, n = 0; g && n < 50; g = groupOf.get(g.__parent), n++) if (g.hidden === true || g.hidden === 1 || g.hidden === '1') return true; return false; };
       const roads = items.filter((o) => o.class === 'MeshRoad' && Array.isArray(o.nodes) && o.nodes.length >= 2 && !isHidden(o));
       const decals = items.filter((o) => o.class === 'DecalRoad' && Array.isArray(o.nodes) && o.nodes.length >= 2 && !isHidden(o) && !/invisible/i.test(String(o.material || '')));
-      if (!statics.length && !roads.length && !decals.length) return;
+
       // materials: *.materials.json and old materials.cs, looked up by mapTo/name (any case)
       const omats = new Map();
       const addMat = (keyName, def, file) => { for (const n of [def.mapTo, def.name, keyName]) if (typeof n === 'string' && n && !omats.has(n.toLowerCase())) omats.set(n.toLowerCase(), { def, file }); };
@@ -5285,6 +5317,8 @@
         if (!ref.includes('/') && fromFile) return findTex(fromFile.replace(/[^/]*$/, '') + ref);
         return null;
       };
+      const alphaTestOf = (def) => !!def && (def.alphaTest === true || def.alphaTest === 1);
+      let fakeTextures = 0;
       const objMaterial = async (bng) => {
         const key = String(bng || '').replace(/(-material)+$/i, '');
         if (madeMats.has(key.toLowerCase())) return madeMats.get(key.toLowerCase());
@@ -5299,11 +5333,20 @@
         for (const st of stages) { const r = st.baseColorMap || st.colorMap || st.diffuseMap; if (r) { texEntry = findAnyTex(r, found.file); break; } }
         let col = Array.isArray(s0.baseColorFactor) ? s0.baseColorFactor.slice(0, 3).map(Number) : Array.isArray(s0.diffuseColor) ? s0.diffuseColor.slice(0, 3).map(Number) : [0.6, 0.6, 0.6];
         if (!texEntry && !def) col = [0.55, 0.55, 0.57];
-        const alphaTest = !!def && (def.alphaTest === true || def.alphaTest === 1);
+        const alphaTest = alphaTestOf(def);
         const translucent = !!def && def.translucent === true && !alphaTest;
         const L2 = [`material ${name}`, '{', '\treceive_shadows on', '\ttechnique', '\t{', '\t\tpass', '\t\t{',
           `\t\t\tambient ${col.map((v) => (+v || 0).toFixed(3)).join(' ')}`, `\t\t\tdiffuse ${col.map((v) => (+v || 0).toFixed(3)).join(' ')} 1`];
-        if (def && def.doubleSided) L2.push('\t\t\tcull_hardware none');
+        // tree and bush materials whose textures are in BeamNG's own files: a made-up bark or
+        // leafy texture (leaf cards drawn as flat squares otherwise)
+        let fake = null;
+        if (!texEntry && def) {
+          const nm = key.toLowerCase();
+          if (alphaTestOf(def) && /lea(f|ves)|foliage|branch|needle|vine|fir|tro_|creosote|shrub|bush|palm|fern|grass/.test(nm)) fake = /dead|dry|branch/.test(nm) && !/green/.test(nm) ? (/creosote|dry/.test(nm) ? 'dry' : 'dead') : /tro_|palm|vine/.test(nm) ? 'tropical' : /creosote|shrub|bush/.test(nm) ? 'bush' : 'fir';
+          else if (/bark|trunk/.test(nm)) fake = /tro_|palm/.test(nm) ? 'barkLight' : 'bark';
+        }
+        if (fake) { col = [1, 1, 1]; L2[7] = '\t\t\tambient 1.000 1.000 1.000'; L2[8] = '\t\t\tdiffuse 1.000 1.000 1.000 1'; }
+        if ((def && def.doubleSided) || (fake && fake !== 'bark' && fake !== 'barkLight')) L2.push('\t\t\tcull_hardware none');
         if (alphaTest) L2.push(`\t\t\talpha_rejection greater ${Math.max(1, Math.min(254, Math.round(num(def.alphaRef, 100) || 100)))}`);
         if (translucent) L2.push('\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off');
         if (texEntry) {
@@ -5317,6 +5360,16 @@
             madeTex.set(texEntry.path, tname);
           }
           L2.push('\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${tname}`, '\t\t\t}');
+        }
+        if (fake) {
+          if (!madeTex.has('fake:' + fake)) {
+            const tname = `${base}-obj${madeTex.size}.dds`;
+            files.push({ path: tname, data: encodeDDS(fakeFoliage(fake)), binary: true });
+            madeTex.set('fake:' + fake, tname);
+          }
+          if (!alphaTest && fake !== 'bark' && fake !== 'barkLight') L2.push('\t\t\talpha_rejection greater 128');
+          L2.push('\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${madeTex.get('fake:' + fake)}`, '\t\t\t}');
+          fakeTextures++;
         }
         L2.push('\t\t}', '\t}', '}', '');
         matText.push(...L2);
@@ -5443,6 +5496,195 @@
         roadsMade++;
       }
       objectReport.meshRoads = roadsMade;
+      // ---- forest (trees, bushes, cacti, rocks) ----
+      // Trees and bushes go to RoR's paged trees (batched nearby, flat pictures far away: the
+      // cheapest way RoR draws thousands of them), one 'trees' line per model with a 2 m map of
+      // where each one stands. Rocks need their exact tilt, size and solid shape, so they are
+      // merged into 256 m tiles (one model each, with collision) instead of thousands of objects.
+      const forestReport = { trees: 0, rocks: 0, kinds: 0 };
+      if (opts.forest !== false) {
+        const fdefs = new Map();
+        const fitems = [];
+        for (const e of entries) {
+          const p = e.path.replace(/\\/g, '/').toLowerCase();
+          if (!p.includes(`levels/${lvlLow}/`)) continue;
+          if (/\.forest4\.json$/.test(p)) {
+            for (const line of (await readText(e)).split(/\r?\n/)) {
+              const l = line.trim(); if (!l) continue;
+              try { const o = JSON.parse(l); if (o && typeof o.type === 'string' && Array.isArray(o.pos)) fitems.push(o); } catch (err) { /* skip */ }
+            }
+          } else if (/manageditemdata\.json$|forest.*\.json$/.test(p)) {
+            let d; try { d = parseJBeam(await readText(e), e.path); } catch (err) { continue; }
+            for (const [k, v] of Object.entries(d)) if (isDict(v) && /ForestItemData$/i.test(String(v.class || '')) && typeof v.shapeFile === 'string') fdefs.set(String(v.name || k).toLowerCase(), v);
+          }
+        }
+        const daeCache = new Map();
+        const loadDae = async (shapeFile) => {
+          const key = shapeFile.toLowerCase();
+          if (daeCache.has(key)) return daeCache.get(key);
+          let res = null;
+          const dae = byPath.get(shapeFile.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()) || byName.get(shapeFile.split('/').pop().toLowerCase());
+          if (dae && /\.dae$/i.test(dae.path)) {
+            try {
+              const doc = parseCollada(await readText(dae));
+              const seen = new Set(), lods = new Map(), col = [];
+              for (const it of doc.meshes.values()) {
+                if (seen.has(it)) continue; seen.add(it);
+                const nm = String(it.name || '');
+                if (/^bounds$/i.test(it.root) || /^nulldetail|^bounds/i.test(nm)) continue;
+                if (/^col|collision|^los/i.test(nm)) { col.push(it); continue; }
+                const m = /_a(\d+)$/i.exec(nm.replace(/Mesh$/, ''));
+                const size = m ? +m[1] : 0;
+                if (!lods.has(size)) lods.set(size, []);
+                lods.get(size).push(it);
+              }
+              const geo = (list) => list.map((it) => { try { return colladaGeometry(doc, it); } catch (err) { return null; } }).filter(Boolean);
+              const levels = [...lods].map(([size, its]) => { const g = geo(its); return { size, geo: g, tris: g.reduce((n, x) => n + x.subs.reduce((a, s) => a + s.idx.length / 3, 0), 0) }; }).filter((l) => l.tris > 0).sort((a, b) => b.tris - a.tris);
+              res = { levels, col: geo(col), path: dae.path };
+            } catch (err) { notes.push(`Forest model ${dae.path.split('/').pop()}: ${err.message}`); }
+          }
+          daeCache.set(key, res);
+          return res;
+        };
+        // corners shared by several triangles are stored once (Collada files often repeat them)
+        const welded = new WeakMap();
+        const weld = (g) => {
+          if (welded.has(g)) return welded.get(g);
+          const map = new Map(), P = [], Nn = [], T = [], remap = new Int32Array(g.pos.length / 3);
+          for (let v = 0; v < remap.length; v++) {
+            const k = [g.pos[v * 3], g.pos[v * 3 + 1], g.pos[v * 3 + 2], g.nrm[v * 3], g.nrm[v * 3 + 1], g.nrm[v * 3 + 2], g.uv[v * 2] || 0, g.uv[v * 2 + 1] || 0].map((x) => Math.round(x * 1e4)).join(',');
+            let n = map.get(k);
+            if (n === undefined) { n = P.length / 3; map.set(k, n); P.push(g.pos[v * 3], g.pos[v * 3 + 1], g.pos[v * 3 + 2]); Nn.push(g.nrm[v * 3], g.nrm[v * 3 + 1], g.nrm[v * 3 + 2]); T.push(g.uv[v * 2] || 0, g.uv[v * 2 + 1] || 0); }
+            remap[v] = n;
+          }
+          const out = { pos: P, nrm: Nn, uv: T, subs: g.subs.map((sb) => ({ material: sb.material, idx: Array.from(sb.idx, (i) => remap[i]) })) };
+          welded.set(g, out);
+          return out;
+        };
+        // the most detailed level of detail with at most maxTris triangles (else the simplest)
+        const pickLod = (d, maxTris) => d.levels.find((l) => l.tris <= maxTris) || d.levels[d.levels.length - 1];
+        const isRock = (t, def) => /rock|stone|boulder|cliff/i.test(t + ' ' + def.shapeFile);
+        const groups = new Map(); // tree model -> {cells, smin, smax, collide}
+        const rockTiles = new Map();
+        let missingForest = 0;
+        const G = 2; // m, tree placement grid
+        const RT = 256;
+        for (const fi of fitems) {
+          const def = fdefs.get(fi.type.toLowerCase());
+          if (!def) { missingForest++; continue; }
+          const p = fi.pos.map(Number), sc = num(fi.scale, 1);
+          const X = p[0] - pos[0], Z = W - (p[1] - pos[1]);
+          if (!(X >= 0 && X < W && Z >= 0 && Z < W)) continue;
+          if (isRock(fi.type, def)) {
+            const tk = `${Math.floor(X / RT)},${Math.floor(Z / RT)}`;
+            if (!rockTiles.has(tk)) rockTiles.set(tk, { ox: Math.floor(X / RT) * RT, oz: Math.floor(Z / RT) * RT, list: [] });
+            rockTiles.get(tk).list.push({ def, p, sc, r: Array.isArray(fi.rotationMatrix) && fi.rotationMatrix.length >= 9 ? fi.rotationMatrix.map(Number) : [1, 0, 0, 0, 1, 0, 0, 0, 1] });
+            continue;
+          }
+          const key = def.shapeFile.toLowerCase();
+          if (!groups.has(key)) groups.set(key, { def, cells: new Set(), smin: Infinity, smax: -Infinity, collide: !/shrub|bush|grass|fern|flower|plant|weed/i.test(fi.type + ' ' + def.shapeFile) && def.collidable !== false });
+          const gr = groups.get(key);
+          gr.cells.add(Math.floor(Z / G) * Math.ceil(W / G) + Math.floor(X / G));
+          gr.smin = Math.min(gr.smin, sc); gr.smax = Math.max(gr.smax, sc);
+        }
+        // trees: Y-up models (RoR's paged trees only turn them about the vertical)
+        const DN = Math.ceil(W / G);
+        let gi = 0;
+        for (const [key, gr] of groups) {
+          if (gi % 4 === 0) log(`Trees: ${gi} of ${groups.size} kinds…`);
+          gi++;
+          const d = await loadDae(gr.def.shapeFile);
+          if (!d || !d.levels.length) { missingForest += gr.cells.size; continue; }
+          const lod = pickLod(d, 1500);
+          const vg = await merge(lod.geo, objMaterial);
+          if (!vg) continue;
+          const yup = (a) => { const o = new Float64Array(a.length); for (let i = 0; i < a.length; i += 3) { o[i] = a[i]; o[i + 1] = a[i + 2]; o[i + 2] = -a[i + 1]; } return o; };
+          const id = `${base}-tree${forestReport.kinds}`;
+          files.push({ path: `${id}.mesh`, data: writeOgreMesh(yup(vg.pos), yup(vg.nrm), vg.uv, vg.subs), binary: true });
+          // where they stand: white pixels on a black 2 m map (row 0 = north edge)
+          const img = new Uint8Array(DN * DN * 4);
+          for (let i = 3; i < img.length; i += 4) img[i] = 255;
+          for (const c of gr.cells) img.fill(255, c * 4, c * 4 + 3);
+          files.push({ path: `${id}-where.png`, data: await encodePNG(DN, DN, img), binary: true });
+          // a plain 8-sided trunk to bump into (RoR shrinks a paged tree's collision model ten
+          // times, so it is made ten times too big)
+          let col = '';
+          if (gr.collide) {
+            const cg = d.col.length ? d.col : lod.geo;
+            let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+            for (const g of cg) for (let i = 0; i < g.pos.length; i++) { lo[i % 3] = Math.min(lo[i % 3], g.pos[i]); hi[i % 3] = Math.max(hi[i % 3], g.pos[i]); }
+            const rad = Math.max(0.1, Math.min(0.6, Math.min(hi[0] - lo[0], hi[1] - lo[1]) / 2 * (d.col.length ? 1 : 0.15)));
+            const ht = Math.max(1, Math.min(8, hi[2] - Math.min(0, lo[2])));
+            const P = [], Nn = [], T = [], idx = [];
+            const S = 10, n = 8;
+            for (let i = 0; i < n; i++) {
+              const a0 = (i / n) * 2 * Math.PI, a1 = ((i + 1) / n) * 2 * Math.PI, am = (a0 + a1) / 2;
+              const v = P.length / 3;
+              for (const [a, y] of [[a0, 0], [a1, 0], [a1, ht], [a0, ht]]) { P.push(Math.cos(a) * rad * S, (y - 0.5) * S, -Math.sin(a) * rad * S); Nn.push(Math.cos(am), 0, -Math.sin(am)); T.push(0, 0); }
+              idx.push(v, v + 1, v + 2, v, v + 2, v + 3);
+            }
+            const top = P.length / 3;
+            for (let i = 0; i < n; i++) { const a = (i / n) * 2 * Math.PI; P.push(Math.cos(a) * rad * S, (ht - 0.5) * S, -Math.sin(a) * rad * S); Nn.push(0, 1, 0); T.push(0, 0); }
+            for (let i = 1; i < n - 1; i++) idx.push(top, top + i, top + i + 1);
+            col = `${id}-col.mesh`;
+            files.push({ path: col, data: writeOgreMesh(Float64Array.from(P), Float64Array.from(Nn), Float64Array.from(T), [{ material: hiddenMat, idx }]), binary: true });
+          }
+          const s0 = Number.isFinite(gr.smin) ? gr.smin : 1, s1 = Number.isFinite(gr.smax) ? gr.smax : 1;
+          treeLines.push(`trees 0, 360, ${+s0.toFixed(3)}, ${+s1.toFixed(3)}, 1, 120, 1000, ${id}.mesh none ${id}-where.png ${G}${col ? ' ' + col : ''}`);
+          forestReport.trees += gr.cells.size; forestReport.kinds++;
+        }
+        // rocks: merged per tile into ordinary fixed objects with collision
+        let rti = 0;
+        for (const tile of rockTiles.values()) {
+          log(`Rocks: tile ${++rti} of ${rockTiles.size}…`);
+          const vis = new Map(), cP = [], cI = [];
+          const vP = [], vN = [], vT = [];
+          for (const rk of tile.list) {
+            const d = await loadDae(rk.def.shapeFile);
+            if (!d || !d.levels.length) { missingForest++; continue; }
+            const r = rk.r, R = [[r[0], r[3], r[6]], [r[1], r[4], r[7]], [r[2], r[5], r[8]]];
+            const toLocal = (x, y, z) => {
+              const wx = R[0][0] * x + R[0][1] * y + R[0][2] * z, wy = R[1][0] * x + R[1][1] * y + R[1][2] * z, wz = R[2][0] * x + R[2][1] * y + R[2][2] * z;
+              return [wx * rk.sc + rk.p[0] - pos[0] - tile.ox, wy * rk.sc + rk.p[1] - pos[1] - (W - tile.oz), wz * rk.sc + rk.p[2] - pos[2]];
+            };
+            for (const g of pickLod(d, 500).geo.map(weld)) {
+              const off = vP.length / 3;
+              for (let i = 0; i < g.pos.length; i += 3) {
+                vP.push(...toLocal(g.pos[i], g.pos[i + 1], g.pos[i + 2]));
+                const nx = g.nrm[i], ny = g.nrm[i + 1], nz = g.nrm[i + 2];
+                vN.push(R[0][0] * nx + R[0][1] * ny + R[0][2] * nz, R[1][0] * nx + R[1][1] * ny + R[1][2] * nz, R[2][0] * nx + R[2][1] * ny + R[2][2] * nz);
+              }
+              for (let i = 0; i < g.pos.length / 3; i++) vT.push(g.uv[2 * i] || 0, g.uv[2 * i + 1] || 0);
+              for (const sb of g.subs) {
+                const m = await objMaterial(sb.material);
+                if (!vis.has(m)) vis.set(m, []);
+                const arr = vis.get(m);
+                for (const ix of sb.idx) arr.push(ix + off);
+              }
+            }
+            // collision: a simple level of detail (about 150 triangles at most)
+            for (const g of pickLod(d, 150).geo.map(weld)) {
+              const off = cP.length / 3;
+              for (let i = 0; i < g.pos.length; i += 3) cP.push(...toLocal(g.pos[i], g.pos[i + 1], g.pos[i + 2]));
+              for (const sb of g.subs) for (const ix of sb.idx) cI.push(ix + off);
+            }
+            forestReport.rocks++;
+          }
+          if (!vP.length) continue;
+          const id = `${base}-rocks${rti}`;
+          files.push({ path: `${id}.mesh`, data: writeOgreMesh(Float64Array.from(vP), Float64Array.from(vN), Float64Array.from(vT), [...vis].map(([material, idx]) => ({ material, idx }))), binary: true });
+          let lo = [Infinity, Infinity, Infinity], hi = [-Infinity, -Infinity, -Infinity];
+          for (let k = 0; k < vP.length; k++) { lo[k % 3] = Math.min(lo[k % 3], vP[k]); hi[k % 3] = Math.max(hi[k % 3], vP[k]); }
+          const cn = new Float64Array(cP.length); for (let k = 2; k < cn.length; k += 3) cn[k] = 1;
+          const cg = cI.length ? { pos: Float64Array.from(cP), nrm: cn, uv: new Float64Array(cP.length / 3 * 2), subs: [{ material: hiddenMat, idx: cI }] } : null;
+          const rec = { id, key: `rocks|${rti}`, mesh: `${id}.mesh`, col: `${id}-col.mesh`, cg, maxScale: cg ? 1 : 0, size: [0, 1, 2].map((k) => hi[k] - lo[k]) };
+          shapes.set(rec.key, rec);
+          insts.push({ rec, sc: [1, 1, 1], Q: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], pos: [tile.ox, 0, tile.oz], visible: true, collide: !!cg, dist: 600 });
+        }
+        if (missingForest) notes.push(`${missingForest} tree(s)/rock(s) left out: their models aren't in the mod.`);
+        if (forestReport.trees) notes.push(`Trees are placed within about ${(G * 0.71).toFixed(1)} m of where they stand in BeamNG, turned and sized at random within each kind's range (RoR's paged trees work that way).`);
+      }
+      objectReport.trees = forestReport.trees; objectReport.rocks = forestReport.rocks;
       // RoR files each collision triangle under every 2 m ground cell its bounding box covers:
       // a triangle kilometres long (invisible boundary walls) means millions of entries and a
       // load that never ends. Collision triangles are cut to at most ~12 m across, and each
@@ -5515,6 +5757,7 @@
         if (rec.sp && rec.colUsed) files.push({ path: rec.col, data: writeOgreMesh(rec.sp.pos, rec.sp.nrm, rec.sp.uv, rec.sp.subs), binary: true });
         rec.sp = null;
       }
+      let curDist = 1500;
       for (const it of insts) {
         const { rec, sc } = it;
         if (!it.visible && !it.collide) { skipped++; continue; }
@@ -5530,6 +5773,8 @@
           L.push('end', '');
           files.push({ path: `${oname}.odef`, data: L.join('\n') });
         }
+        const dist = it.dist || 1500;
+        if (dist !== curDist) { tobjLines.push(`set_default_rendering_distance ${dist}`); curDist = dist; }
         tobjLines.push(`${it.pos.map(fmt).join(', ')}, ${eulerXYZ(it.Q).map(fmt).join(', ')}, ${oname}`);
         placed++;
       }
@@ -5780,9 +6025,10 @@
       files.push({ path: `${base}-objects.material`, data: matText.join('\n') });
       objectReport.placed = placed; objectReport.models = shapes.size; objectReport.collisionTris = nTris;
       if (skipped) notes.push(`${skipped} object(s) left out (no model, invisible without collision).`);
+      if (fakeTextures) notes.push(`${fakeTextures} tree/bush material(s) use textures from BeamNG's own game files; given a simple made-up bark or leaf texture instead.`);
       if (missingMats) notes.push(`${missingMats} object material(s) not in the map (BeamNG's own game files); shown plain grey.`);
     })();
-    files.push({ path: `${base}.tobj`, data: tobjLines.join('\n') + '\n' });
+    files.push({ path: `${base}.tobj`, data: [...tobjLines, ...treeLines].join('\n') + '\n' });
     files.push({ path: `${base}.terrn2`, data: [
       '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1',
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
