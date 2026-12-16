@@ -176,7 +176,7 @@ footer p { margin: 0 0 6px; }
     </section>
 
     <details class="sheet" style="padding:12px 16px" open>
-      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures, objects, roads, trees and spawn point)</summary>
+      <summary><b>Convert a BeamNG map</b> (experimental: terrain, ground textures, objects, roads, trees, water, spawn points and AI traffic)</summary>
       <div style="display:grid;gap:8px;padding-top:10px;font-size:14px">
         <p style="margin:0">Pick the map's zip (the one that goes in BeamNG's mods folder). You get a zip to put in Rigs of Rods' <span class="mono">Documents\My Games\Rigs of Rods\mods</span> folder; the map then shows up in the terrain list. Obstacles, ramps and buildings are converted as fixed, solid objects. The map's sea becomes RoR water.</p>
         <div class="row"><input type="file" id="mapFile" accept=".zip"><button type="button" class="primary" id="mapBtn">Convert map</button><span class="status" id="mapStatus"></span></div>
@@ -234,7 +234,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v82';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v83';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5263,6 +5263,508 @@ footer p { margin: 0 0 6px; }
     if (Math.abs(sb) > 0.99999) return [Math.atan2(Q[2][1], Q[1][1]) * d, b * d, 0];
     return [Math.atan2(-Q[1][2], Q[2][2]) * d, b * d, Math.atan2(-Q[0][1], Q[0][0]) * d];
   }
+  // ---- AI traffic: a lane network from BeamNG's AI roads (DecalRoad with drivability > 0) ----
+  // roads: [{ nodes: [[X, Y, Z, width]] (RoR axes), oneWay }]; ground(X, Z) -> height.
+  // Returns { lanes: [{ pts: [[X, Y, Z]], edge, dir }], next: [[laneIndex]], junctions: [[X, Z, nEdges]] }.
+  function buildTrafficNet(roads, ground, o) {
+    o = o || {};
+    const STEP = 3, JOIN = o.join || 20, TJOIN = o.tjoin || 12, OFFG = o.offGround || 2.5;
+    // 1. on-ground runs of each road, sampled every STEP m along a Catmull-Rom curve
+    let pieces = [];
+    for (const r of roads) {
+      const ns = r.nodes.filter((n) => n.every(Number.isFinite));
+      let run = [];
+      const flush = () => { if (run.length >= 2) pieces.push({ nodes: run, oneWay: !!r.oneWay }); run = []; };
+      for (const n of ns) { if (Math.abs(n[1] - ground(n[0], n[2])) > OFFG) flush(); else run.push(n); }
+      flush();
+    }
+    pieces = pieces.map((pc) => {
+      const ns = pc.nodes, out = [];
+      for (let i = 0; i < ns.length - 1; i++) {
+        const p0 = ns[Math.max(0, i - 1)], p1 = ns[i], p2 = ns[i + 1], p3 = ns[Math.min(ns.length - 1, i + 2)];
+        const segLen = Math.hypot(p2[0] - p1[0], p2[2] - p1[2]);
+        const k = Math.max(1, Math.ceil(segLen / STEP));
+        for (let j = 0; j < k; j++) {
+          const t = j / k, t2 = t * t, t3 = t2 * t;
+          const cr = (a, b, c, d) => 0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+          out.push([cr(p0[0], p1[0], p2[0], p3[0]), cr(p0[2], p1[2], p2[2], p3[2]), p1[3] + (p2[3] - p1[3]) * t]);
+        }
+      }
+      const l = ns[ns.length - 1]; out.push([l[0], l[2], l[3]]);
+      return { s: out, oneWay: pc.oneWay };
+    });
+    // 2. T-junctions: a free road end close to the middle of another road splits that road there
+    const d2 = (a, b) => (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2;
+    const ends = [];
+    pieces.forEach((pc, i) => { ends.push({ i, e: 0, p: pc.s[0] }, { i, e: 1, p: pc.s[pc.s.length - 1] }); });
+    const splits = pieces.map(() => new Set());
+    for (const en of ends) {
+      if (ends.some((f) => f !== en && d2(f.p, en.p) < JOIN * JOIN)) continue;
+      let best = null;
+      pieces.forEach((pc, j) => {
+        if (j === en.i) return;
+        for (let k = 1; k < pc.s.length - 1; k++) {
+          const dd = d2(pc.s[k], en.p);
+          if (dd < TJOIN * TJOIN && (!best || dd < best.dd)) best = { j, k, dd };
+        }
+      });
+      if (best && best.k * STEP > JOIN && (pieces[best.j].s.length - 1 - best.k) * STEP > JOIN) splits[best.j].add(best.k);
+    }
+    const edges = [];
+    pieces.forEach((pc, i) => {
+      const cut = [...splits[i]].sort((a, b) => a - b);
+      let from = 0;
+      for (const k of [...cut, pc.s.length - 1]) { if (k - from >= 1) edges.push({ s: pc.s.slice(from, k + 1), oneWay: pc.oneWay }); from = k; }
+    });
+    // 3. junctions: road ends within JOIN m of each other are one junction
+    const juncs = [];
+    const juncOf = (p) => {
+      for (let j = 0; j < juncs.length; j++) if (d2(juncs[j].p, p) < JOIN * JOIN) return j;
+      juncs.push({ p: [p[0], p[1]], n: 0 }); return juncs.length - 1;
+    };
+    for (const e of edges) { e.a = juncOf(e.s[0]); e.b = juncOf(e.s[e.s.length - 1]); juncs[e.a].n++; juncs[e.b].n++; }
+    // 4. lanes: right-hand lane each way (a one-way road: down the middle)
+    const lanes = [];
+    const heading = (a, b) => Math.atan2(b[1] - a[1], b[0] - a[0]);
+    const makeLane = (s, off) => {
+      const pts = s.map((p, k) => {
+        const a = s[Math.max(0, k - 1)], b = s[Math.min(s.length - 1, k + 1)];
+        const dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz) || 1;
+        const x = p[0] + (-dz / L) * off * p[2], z = p[1] + (dx / L) * off * p[2];
+        return [x, z];
+      });
+      // waypoints for RoR's AI: every 25 m on straights, closer where the road bends
+      const wp = [pts[0]];
+      let acc = 0, h0 = heading(pts[0], pts[Math.min(1, pts.length - 1)]);
+      for (let k = 1; k < pts.length - 1; k++) {
+        acc += Math.hypot(pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]);
+        const h = heading(pts[k], pts[k + 1]);
+        let dh = Math.abs(h - h0); if (dh > Math.PI) dh = 2 * Math.PI - dh;
+        if (acc >= 25 || (acc >= 9 && dh > 0.35)) { wp.push(pts[k]); acc = 0; h0 = h; }
+      }
+      const last = pts[pts.length - 1];
+      if (Math.hypot(last[0] - wp[wp.length - 1][0], last[1] - wp[wp.length - 1][1]) < 6 && wp.length > 1) wp.pop();
+      wp.push(last);
+      return wp.map((p) => [p[0], ground(p[0], p[1]), p[1]]);
+    };
+    edges.forEach((e, ei) => {
+      if (e.oneWay) lanes.push({ pts: makeLane(e.s, 0), edge: ei, dir: 1, from: e.a, to: e.b });
+      else {
+        lanes.push({ pts: makeLane(e.s, 0.25), edge: ei, dir: 1, from: e.a, to: e.b });
+        lanes.push({ pts: makeLane([...e.s].reverse(), 0.25), edge: ei, dir: -1, from: e.b, to: e.a });
+      }
+    });
+    // 5. which lanes follow which: leave a junction on another road; a U-turn only at a junction
+    //    with nothing else (a dead end has no next lane: the script takes the car away there)
+    const dirOf = (pts, atEnd) => { const n = pts.length; return atEnd ? heading([pts[n - 2][0], pts[n - 2][2]], [pts[n - 1][0], pts[n - 1][2]]) : heading([pts[0][0], pts[0][2]], [pts[1][0], pts[1][2]]); };
+    const next = lanes.map((L) => {
+      const out = [];
+      lanes.forEach((M, mi) => {
+        if (M.from !== L.to || M.edge === L.edge) return;
+        let dh = Math.abs(dirOf(M.pts, false) - dirOf(L.pts, true)); if (dh > Math.PI) dh = 2 * Math.PI - dh;
+        if (dh < 2.4) out.push(mi);
+      });
+      return out;
+    });
+    return { lanes, next, junctions: juncs.map((j) => [j.p[0], j.p[1], j.n]) };
+  }
+
+  // AI traffic for RoR (AngelScript terrain script): a "Traffic" window starts it; cars spawn on
+  // the lane network near you, drive random routes with RoR's AI driver, and are recycled.
+  function trafficScript(net, { title, base }) {
+    const fl = (v) => `${v.toFixed(1)}f`;
+    const WX = [], WY = [], WZ = [], LS = [], LN = [], NS = [], NC = [], NX = [];
+    for (const L of net.lanes) { LS.push(WX.length); LN.push(L.pts.length); for (const p of L.pts) { WX.push(fl(p[0])); WY.push(fl(p[1])); WZ.push(fl(p[2])); } }
+    net.next.forEach((n) => { NS.push(NX.length); NC.push(n.length); NX.push(...n); });
+    const arr = (t, a) => { const lines = []; for (let i = 0; i < a.length; i += 16) lines.push('    ' + a.slice(i, i + 16).join(', ')); return `array<${t}> = {\n${lines.join(',\n')}\n};`; };
+    const decl = (t, name, a) => arr(t, a).replace(`array<${t}> =`, `array<${t}> ${name} =`);
+    return `// ${title}: AI traffic, made by jbeam2ror ${CONVERTER_VERSION}
+// Cars drive on the map's AI roads (from the BeamNG map) using RoR's own AI driver.
+// Open the "Traffic" window, tick the vehicles to use, and press Start traffic.
+
+// ---- lane network: waypoints of each lane (one direction of a road), and which lanes follow ----
+${decl('float', 'WX', WX)}
+${decl('float', 'WY', WY)}
+${decl('float', 'WZ', WZ)}
+${decl('int', 'LS', LS)}
+${decl('int', 'LN', LN)}
+${decl('int', 'NS', NS)}
+${decl('int', 'NC', NC)}
+array<int> NX = {${NX.length ? NX.join(', ') : ''}};
+
+// ---- settings (the window changes them) ----
+int carCount = 4;          // cars at once
+float spawnNear = 150.0;   // cars appear between these distances from you (m)
+float spawnFar = 450.0;
+float removeFar = 700.0;   // and are taken away beyond this
+bool running = false;
+
+class TrafficCar
+{
+    int id = -1;               // RoR actor instance id (-1 while waiting for it to appear)
+    array<int> lanes;          // lanes given to RoR's AI driver, in order
+    vector3 spawnPos;
+    float waitTime = 0.0;      // seconds since the spawn request
+    float age = 0.0;
+    float stillTime = 0.0;     // seconds without moving
+    vector3 lastPos;
+    float wakeTimer = 0.0;
+    bool ending = false;       // on the last lane before a dead end
+}
+array<TrafficCar@> cars;
+array<int> knownIds;           // actors that existed before we asked for a car
+float spawnCooldown = 0.0;
+
+// ---- vehicles to use: picked in the window, remembered between sessions ----
+array<string> vehFiles;
+array<string> vehNames;
+array<bool> vehOn;
+LocalStorageClass@ store;
+string vehFilter = "";
+
+void main()
+{
+    @store = LocalStorageClass("jbeam2ror_traffic");
+    store.reload();
+    if (store.exists("cars"))
+        carCount = store.getInt("cars");
+    loadVehicles();
+    game.log("Traffic: " + LS.length() + " lanes, " + WX.length() + " waypoints");
+}
+
+void loadVehicles()
+{
+    vehFiles.resize(0); vehNames.resize(0); vehOn.resize(0);
+    dictionary@ res = modcache.query({ {'filter_type', LOADER_TYPE_ALLBEAM} });
+    if (@res == null)
+        return;
+    array<CacheEntryClass@> entries = cast<array<CacheEntryClass@>>(res['entries']);
+    for (uint i = 0; i < entries.length(); i++)
+    {
+        string ext = entries[i].fext;
+        if (ext != "truck" && ext != "car")
+            continue;
+        vehFiles.insertLast(entries[i].fname);
+        vehNames.insertLast(entries[i].dname);
+        string key = "veh_" + entries[i].fname;
+        vehOn.insertLast(store.exists(key) && store.getBool(key));
+    }
+}
+
+void saveVehicles()
+{
+    for (uint i = 0; i < vehFiles.length(); i++)
+        store.setBool("veh_" + vehFiles[i], vehOn[i]);
+    store.setInt("cars", carCount);
+    store.save();
+}
+
+int pickedCount()
+{
+    int n = 0;
+    for (uint i = 0; i < vehOn.length(); i++)
+        if (vehOn[i]) n++;
+    return n;
+}
+
+string randomVehicle()
+{
+    int n = pickedCount();
+    if (n == 0)
+        return "";
+    int k = int(rnd() * n);
+    for (uint i = 0; i < vehOn.length(); i++)
+    {
+        if (!vehOn[i]) continue;
+        if (k == 0) return vehFiles[i];
+        k--;
+    }
+    return "";
+}
+
+string lower(string s)
+{
+    for (uint i = 0; i < s.length(); i++)
+    {
+        uint8 ch = s[i];
+        if (ch >= 65 && ch <= 90)
+            s[i] = ch + 32;
+    }
+    return s;
+}
+
+uint rndState = 12345;
+float rnd()
+{
+    rndState = rndState * 1103515245 + 12345;
+    return float((rndState >> 8) & 0xFFFF) / 65536.0;
+}
+
+vector3 wp(int lane, int k)
+{
+    int i = LS[lane] + k;
+    return vector3(WX[i], WY[i], WZ[i]);
+}
+
+vector3 playerPos()
+{
+    BeamClass@ a = game.getCurrentTruck();
+    if (@a != null)
+        return a.getPosition();
+    return game.getPersonPosition();
+}
+
+float flatDist(vector3 a, vector3 b)
+{
+    float dx = a.x - b.x;
+    float dz = a.z - b.z;
+    return sqrt(dx * dx + dz * dz);
+}
+
+BeamClass@ actorById(int id)
+{
+    array<BeamClass@>@ all = game.getAllTrucks();
+    for (uint i = 0; i < all.length(); i++)
+        if (all[i].getInstanceId() == id)
+            return all[i];
+    return null;
+}
+
+// ---- spawning ----
+void requestCar()
+{
+    string file = randomVehicle();
+    if (file == "")
+        return;
+    vector3 me = playerPos();
+    // a random waypoint at the right distance, not near another car, not on a lane's last stretch
+    for (int tries = 0; tries < 40; tries++)
+    {
+        int lane = int(rnd() * LS.length());
+        if (LN[lane] < 3) continue;
+        int k = int(rnd() * (LN[lane] - 2));
+        vector3 p = wp(lane, k);
+        float d = flatDist(p, me);
+        if (d < spawnNear || d > spawnFar) continue;
+        bool crowded = false;
+        for (uint c = 0; c < cars.length(); c++)
+        {
+            vector3 q = cars[c].spawnPos;
+            if (cars[c].id >= 0)
+            {
+                BeamClass@ a = actorById(cars[c].id);
+                if (@a != null) q = a.getPosition();
+            }
+            if (flatDist(p, q) < 60.0) { crowded = true; break; }
+        }
+        if (crowded) continue;
+        vector3 ahead = wp(lane, k + 1);
+        // RoR vehicles face -X: turn -X towards the road direction
+        float ang = atan2(ahead.z - p.z, -(ahead.x - p.x));
+        knownIds.resize(0);
+        array<BeamClass@>@ all = game.getAllTrucks();
+        for (uint i = 0; i < all.length(); i++)
+            knownIds.insertLast(all[i].getInstanceId());
+        game.pushMessage(MSG_SIM_SPAWN_ACTOR_REQUESTED, {
+            {'filename', file},
+            {'position', vector3(p.x, p.y + 0.5, p.z)},
+            {'rotation', quaternion(radian(ang), vector3(0, 1, 0))}
+        });
+        TrafficCar@ c = TrafficCar();
+        c.spawnPos = p;
+        c.lastPos = p;
+        c.lanes.insertLast(lane);
+        c.lanes.insertLast(k + 1); // waypoint to start from (removed once the AI gets its points)
+        cars.insertLast(c);
+        return;
+    }
+}
+
+// a new actor near the spawn point that wasn't there before is ours
+void claimCar(TrafficCar@ c)
+{
+    array<BeamClass@>@ all = game.getAllTrucks();
+    for (uint i = 0; i < all.length(); i++)
+    {
+        int id = all[i].getInstanceId();
+        if (knownIds.find(id) >= 0) continue;
+        bool taken = false;
+        for (uint j = 0; j < cars.length(); j++)
+            if (cars[j].id == id) taken = true;
+        if (taken) continue;
+        if (flatDist(all[i].getPosition(), c.spawnPos) > 30.0) continue;
+        c.id = id;
+        startDriving(c, all[i]);
+        return;
+    }
+}
+
+void startDriving(TrafficCar@ c, BeamClass@ a)
+{
+    int lane = c.lanes[0];
+    int from = c.lanes[1];
+    c.lanes.resize(1);
+    EngineClass@ eng = a.getEngine();
+    if (@eng == null) { removeCar(c); return; }   // a trailer or a load: not a car
+    eng.setAutoMode(SimGearboxMode::AUTO);
+    eng.autoShiftSet(AUTOSWITCH_DRIVE);
+    wake(c.id);
+    VehicleAIClass@ ai = a.getVehicleAI();
+    if (@ai == null) { removeCar(c); return; }
+    // unnamed waypoints: RoR prints a message for every named one it reaches
+    for (int k = from; k < LN[lane]; k++)
+        ai.addWaypoint("", wp(lane, k));
+    ai.setValueAtWaypoint("", AI_SPEED, -1);   // -1: RoR slows down for bends by itself
+    ai.setActive(true);
+}
+
+void wake(int id)
+{
+    game.pushMessage(MSG_SIM_MODIFY_ACTOR_REQUESTED, { {'type', ACTOR_MODIFY_REQUEST_WAKE_UP}, {'instance_id', id} });
+}
+
+void removeCar(TrafficCar@ c)
+{
+    if (c.id >= 0)
+        game.pushMessage(MSG_SIM_DELETE_ACTOR_REQUESTED, { {'instance_id', c.id} });
+    c.id = -2; // gone
+}
+
+// give the AI the next lane before it runs out of road
+void feed(TrafficCar@ c, BeamClass@ a)
+{
+    int last = c.lanes[c.lanes.length() - 1];
+    vector3 endp = wp(last, LN[last] - 1);
+    float d = flatDist(a.getPosition(), endp);
+    if (c.ending)
+    {
+        if (d < 15.0) removeCar(c); // dead end reached
+        return;
+    }
+    if (d > 80.0) return;
+    if (NC[last] == 0) { c.ending = true; return; }
+    int nxt = NX[NS[last] + int(rnd() * NC[last])];
+    VehicleAIClass@ ai = a.getVehicleAI();
+    for (int k = 0; k < LN[nxt]; k++)
+        ai.addWaypoint("", wp(nxt, k));
+    c.lanes.insertLast(nxt);
+    if (c.lanes.length() > 6) c.lanes.removeAt(0);
+}
+
+void stopTraffic()
+{
+    for (uint i = 0; i < cars.length(); i++)
+        removeCar(cars[i]);
+    cars.resize(0);
+    running = false;
+}
+
+void frameStep(float dt)
+{
+    if (running)
+        updateTraffic(dt);
+    drawWindow();
+}
+
+void updateTraffic(float dt)
+{
+    vector3 me = playerPos();
+    spawnCooldown -= dt;
+    for (int i = int(cars.length()) - 1; i >= 0; i--)
+    {
+        TrafficCar@ c = cars[i];
+        if (c.id == -1)
+        {
+            c.waitTime += dt;
+            claimCar(c);
+            if (c.id == -1 && c.waitTime > 8.0) c.id = -2; // never appeared
+            continue;
+        }
+        if (c.id == -2) { cars.removeAt(i); continue; }
+        BeamClass@ a = actorById(c.id);
+        if (@a == null) { cars.removeAt(i); continue; }
+        c.age += dt;
+        vector3 p = a.getPosition();
+        // not moving: wake it up now and then (RoR puts still vehicles to sleep), give up after 25 s
+        if (flatDist(p, c.lastPos) < 0.5 * dt + 0.02) c.stillTime += dt; else c.stillTime = 0.0;
+        c.lastPos = p;
+        c.wakeTimer -= dt;
+        if (c.stillTime > 3.0 && c.wakeTimer <= 0.0) { wake(c.id); c.wakeTimer = 5.0; }
+        if (c.stillTime > 25.0 || flatDist(p, me) > removeFar || p.y < -50.0) { removeCar(c); continue; }
+        feed(c, a);
+    }
+    int alive = 0;
+    for (uint i = 0; i < cars.length(); i++)
+        if (cars[i].id != -2) alive++;
+    if (alive < carCount && spawnCooldown <= 0.0)
+    {
+        requestCar();
+        spawnCooldown = 2.0;
+    }
+}
+
+void drawWindow()
+{
+    ImGui::SetNextWindowPos(vector2(20, 360), ImGuiCond_FirstUseEver);
+    bool open = true;
+    if (ImGui::Begin("Traffic", open, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        int alive = 0;
+        for (uint i = 0; i < cars.length(); i++)
+            if (cars[i].id >= 0) alive++;
+        if (running)
+        {
+            ImGui::Text("Traffic on: " + alive + " of " + carCount + " cars driving");
+            if (ImGui::Button("Stop traffic"))
+                stopTraffic();
+        }
+        else
+        {
+            if (pickedCount() == 0)
+                ImGui::TextColored(color(1.0, 0.8, 0.2, 1.0), "Tick at least one vehicle below.");
+            else if (ImGui::Button("Start traffic"))
+            {
+                saveVehicles();
+                running = true;
+                spawnCooldown = 0.0;
+            }
+        }
+        if (ImGui::SliderInt("Cars", carCount, 1, 12))
+            store.setInt("cars", carCount);
+        ImGui::Separator();
+        if (ImGui::CollapsingHeader("Vehicles (" + pickedCount() + " picked)"))
+        {
+            ImGui::InputText("Search", vehFilter);
+            ImGui::SameLine();
+            if (ImGui::Button("Refresh"))
+                loadVehicles();
+            if (ImGui::BeginChild("vehlist", vector2(420, 220), true))
+            {
+                string f = lower(vehFilter);
+                for (uint i = 0; i < vehFiles.length(); i++)
+                {
+                    if (f != "" && lower(vehNames[i]).findFirst(f) < 0 && lower(vehFiles[i]).findFirst(f) < 0)
+                        continue;
+                    ImGui::PushID(int(i));
+                    bool on = vehOn[i];
+                    if (ImGui::Checkbox(vehNames[i], on))
+                    {
+                        vehOn[i] = on;
+                        saveVehicles();
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndChild();
+            ImGui::TextDisabled("Small cars run best; each car costs frame rate.");
+        }
+        ImGui::TextDisabled("Top speed: RoR's menu, Tools > Vehicle AI > Speed.");
+    }
+    ImGui::End();
+}
+`;
+  }
+
   // Rising-flood game for RoR (AngelScript terrain script): the water climbs from `start` to
   // `top` at a speed set in a small window; you are caught once it is over your car (or you).
   function floodScript({ start, top, speed, title }) {
@@ -6582,6 +7084,26 @@ void drawWindow()
       notes.push(`Flood game added: a "Flood escape" window in RoR starts the water rising (${speed} m/s, adjustable) from ${fstart.toFixed(0)} m to the top of the map at ${hi.toFixed(0)} m. RoR's water must be on (Settings, Graphics, Water: Basic).`);
     }
     if (waterLine !== null && !opts.flood) notes.push(`Sea level from the map: ${waterLine.toFixed(1)} m.`);
+    // ---- AI traffic: lanes from the map's AI roads, driven by RoR's AI (a "Traffic" window starts it) ----
+    if (opts.traffic !== false) {
+      const gAt = (X, Z) => {
+        const x = Math.max(0, Math.min(M - 1.001, X)), z = Math.max(0, Math.min(M - 1.001, Z));
+        const c = Math.floor(x), r = Math.floor(z), fx = x - c, fz = z - r, g = (cc, rr) => Hf[rr * M + cc] / 65535 * maxH;
+        return (g(c, r) * (1 - fx) + g(c + 1, r) * fx) * (1 - fz) + (g(c, r + 1) * (1 - fx) + g(c + 1, r + 1) * fx) * fz;
+      };
+      const aiRoads = items.filter((o) => o.class === 'DecalRoad' && num(o.drivability, 0) > 0 && Array.isArray(o.nodes) && o.nodes.length >= 2 && o.hidden !== true && o.hidden !== 1)
+        .map((o) => ({ oneWay: o.oneWay === true || o.oneWay === 1, nodes: o.nodes.map((n) => { const q = toRoRPos([+n[0], +n[1], +n[2]]); return [q[0], q[1], q[2], num(n[3], 8)]; }) }));
+      if (aiRoads.length) {
+        const net = buildTrafficNet(aiRoads, gAt);
+        if (net.lanes.length) {
+          files.push({ path: `${base}-traffic.as`, data: trafficScript(net, { title, base }) });
+          scriptLines.length ? scriptLines.splice(scriptLines.length - 1, 0, `${base}-traffic.as=`) : scriptLines.push('[Scripts]', `${base}-traffic.as=`, '');
+          let km = 0; for (const L of net.lanes) for (let k = 1; k < L.pts.length; k++) km += Math.hypot(L.pts[k][0] - L.pts[k - 1][0], L.pts[k][2] - L.pts[k - 1][2]) / 1000;
+          objectReport.traffic = `${net.lanes.length} lanes (${km.toFixed(1)} km) on ${aiRoads.length} AI road(s), ${net.junctions.filter((j) => j[2] >= 3).length} junction(s), ${net.junctions.filter((j) => j[2] === 1).length} dead end(s)`;
+          notes.push('AI traffic added: a "Traffic" window in RoR lets you tick which of your vehicles to use and starts it. RoR\'s own AI driver drives them; its top speed is set in RoR\'s Tools > Vehicle AI menu.');
+        }
+      } else notes.push('No AI roads in this map (BeamNG roads marked drivable for AI), so no traffic.');
+    }
     files.push({ path: `${base}.terrn2`, data: [
       '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, ...(waterLine !== null ? ['Water = 1', `WaterLine = ${waterLine.toFixed(2)}`] : ['Water = 0']), 'AmbientColor = 1, 1, 1', `CaelumConfigFile = ${base}.os`,
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
@@ -6595,7 +7117,7 @@ void drawWindow()
     return { files, report, fileBase: base };
   }
 
-  const api = { convertMap, _orientCollision: orientCollision, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _meshRoadGeometry: meshRoadGeometry, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
+  const api = { convertMap, _orientCollision: orientCollision, _splitTrisXY: splitTrisXY, _eulerXYZ: eulerXYZ, _meshRoadGeometry: meshRoadGeometry, _buildTrafficNet: buildTrafficNet, _trafficScript: trafficScript, _encodePNG: encodePNG, listMaps, _rawDDS: rawDDS, decodePNG, _shineMask: shineMask, zstdDecompress, parseCdae, cdaeGeometry, cdaeObjectNames, parseDDS, decodeDDS, encodeDDS, convertTexture, _bc7Block: bc7Block, addVisuals, parseCollada, colladaGeometry, writeOgreMesh, readOgreMesh, parseXML, makeZipCompressed, version: CONVERTER_VERSION, experiments: EXPERIMENTS, pack: PACK, _stabilizeModes: stabilizeModes, _simulateDrop: simulateDrop, _loadMaterialDefs: loadMaterialDefs, parseJBeam, evalExpression, openZip, makeZip, loadLibrary, listVehicles, convert, buildModZip, filesToEntries, crc32 };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.J2R = api;
 })(typeof self !== 'undefined' ? self : this);
@@ -7170,6 +7692,7 @@ else root.J2R_SAMPLE = { buildSample };
         ${rep.objects && (rep.objects.meshRoads || rep.objects.paintedRoads) ? `<p style="margin:4px 0">Roads: ${rep.objects.meshRoads || 0} solid mesh road(s), ${rep.objects.paintedRoads || 0} painted road(s)</p>` : ''}
         ${rep.objects && (rep.objects.trees || rep.objects.rocks) ? `<p style="margin:4px 0">Forest: ${rep.objects.trees || 0} trees and bushes, ${rep.objects.rocks || 0} rocks</p>` : ''}
         ${rep.objects && rep.objects.flood ? `<p style="margin:4px 0">Flood game: ${rep.objects.flood}</p>` : ''}
+        ${rep.objects && rep.objects.traffic ? `<p style="margin:4px 0">AI traffic: ${rep.objects.traffic}</p>` : ''}
         ${rep.notes && rep.notes.length ? `<ul style="margin:4px 0">${rep.notes.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>` : ''}`;
       const btn = document.createElement('button');
       btn.type = 'button'; btn.className = 'primary';
