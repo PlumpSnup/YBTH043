@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v81';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v82';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5049,6 +5049,191 @@
     if (Math.abs(sb) > 0.99999) return [Math.atan2(Q[2][1], Q[1][1]) * d, b * d, 0];
     return [Math.atan2(-Q[1][2], Q[2][2]) * d, b * d, Math.atan2(-Q[0][1], Q[0][0]) * d];
   }
+  // Rising-flood game for RoR (AngelScript terrain script): the water climbs from `start` to
+  // `top` at a speed set in a small window; you are caught once it is over your car (or you).
+  function floodScript({ start, top, speed, title }) {
+    const f = (v) => v.toFixed(2);
+    return `// ${title}: rising-flood game, made by jbeam2ror ${CONVERTER_VERSION}
+// The water starts at the sea level and rises until the whole map is under.
+// Get to high ground and stay above it for as long as you can.
+
+const float FLOOD_START = ${f(start)}; // water height at the start (m)
+const float FLOOD_TOP = ${f(top)};     // highest ground on the map (m)
+const float COUNTDOWN = 10.0;          // seconds to get going after pressing Start
+float riseSpeed = ${f(speed)};         // metres per second (slider in the window)
+
+const int FL_READY = 0;
+const int FL_COUNTING = 1;
+const int FL_RISING = 2;
+const int FL_PAUSED = 3;
+const int FL_CAUGHT = 4;
+const int FL_SURVIVED = 5;
+
+int state = FL_READY;
+float level = FLOOD_START;
+float countdown = 0.0;
+float survived = 0.0;
+float best = -1.0;
+bool keepRising = false; // after being caught, let the water keep going to watch
+
+void main()
+{
+    level = FLOOD_START;
+    game.setWaterHeight(level);
+    game.log("Flood escape: water " + formatFloat(FLOOD_START, "", 0, 1) + " m, top " + formatFloat(FLOOD_TOP, "", 0, 1) + " m");
+}
+
+// where the player is: the vehicle they drive, or their character on foot
+bool inVehicle()
+{
+    BeamClass@ a = game.getCurrentTruck();
+    return @a != null;
+}
+
+vector3 playerPos()
+{
+    BeamClass@ a = game.getCurrentTruck();
+    if (@a != null)
+        return a.getPosition();
+    return game.getPersonPosition();
+}
+
+string clock(float s)
+{
+    int t = int(s);
+    int m = t / 60;
+    int r = t % 60;
+    return "" + m + ":" + (r < 10 ? "0" : "") + r;
+}
+
+void say(const string &in msg)
+{
+    game.message(msg, "information.png", 6000, true);
+}
+
+void restart()
+{
+    state = FL_READY;
+    level = FLOOD_START;
+    survived = 0.0;
+    keepRising = false;
+    game.setWaterHeight(level);
+}
+
+void frameStep(float dt)
+{
+    if (state == FL_COUNTING)
+    {
+        countdown -= dt;
+        if (countdown <= 0.0)
+        {
+            state = FL_RISING;
+            say("The flood is rising! Get to high ground.");
+        }
+    }
+    else if (state == FL_RISING || (state == FL_CAUGHT && keepRising))
+    {
+        level += riseSpeed * dt;
+        if (level > FLOOD_TOP + 5.0)
+            level = FLOOD_TOP + 5.0;
+        game.setWaterHeight(level);
+        if (state == FL_RISING)
+        {
+            survived += dt;
+            vector3 p = playerPos();
+            // a car is caught once the water is over its middle, a person once it is chest high
+            float margin = inVehicle() ? 0.5 : 1.3;
+            if (level > p.y + margin)
+            {
+                state = FL_CAUGHT;
+                bool record = best < 0.0 || survived > best;
+                if (record)
+                    best = survived;
+                say("The flood caught you after " + clock(survived) + (record ? " - new best!" : "") );
+            }
+            else if (level >= FLOOD_TOP)
+            {
+                state = FL_SURVIVED;
+                if (best < 0.0 || survived > best)
+                    best = survived;
+                say("You survived! The whole map is under water (" + clock(survived) + ").");
+            }
+        }
+    }
+    drawWindow();
+}
+
+void drawWindow()
+{
+    ImGui::SetNextWindowPos(vector2(20, 140), ImGuiCond_FirstUseEver);
+    bool open = true;
+    if (ImGui::Begin("Flood escape", open, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        vector3 p = playerPos();
+        ImGui::Text("Water level: " + formatFloat(level, "", 0, 1) + " m  (map top " + formatFloat(FLOOD_TOP, "", 0, 0) + " m)");
+        float above = p.y - level;
+        if (above < 5.0)
+            ImGui::TextColored(color(1.0, 0.3, 0.2, 1.0), "You are " + formatFloat(above, "", 0, 1) + " m above the water!");
+        else
+            ImGui::Text("You are " + formatFloat(above, "", 0, 1) + " m above the water");
+        ImGui::Text("Time: " + clock(survived) + (best >= 0.0 ? "   Best: " + clock(best) : ""));
+        ImGui::Separator();
+        if (state == FL_READY)
+        {
+            ImGui::Text("Drive to where you want to start, then press Start.");
+            if (ImGui::Button("Start"))
+            {
+                state = FL_COUNTING;
+                countdown = COUNTDOWN;
+                survived = 0.0;
+            }
+        }
+        else if (state == FL_COUNTING)
+        {
+            ImGui::TextColored(color(1.0, 0.8, 0.2, 1.0), "The flood starts in " + int(countdown + 1.0) + "...");
+            if (ImGui::Button("Cancel"))
+                restart();
+        }
+        else if (state == FL_RISING)
+        {
+            if (ImGui::Button("Pause"))
+                state = FL_PAUSED;
+            ImGui::SameLine();
+            if (ImGui::Button("Restart"))
+                restart();
+        }
+        else if (state == FL_PAUSED)
+        {
+            ImGui::Text("Paused.");
+            if (ImGui::Button("Resume"))
+                state = FL_RISING;
+            ImGui::SameLine();
+            if (ImGui::Button("Restart"))
+                restart();
+        }
+        else if (state == FL_CAUGHT)
+        {
+            ImGui::TextColored(color(1.0, 0.3, 0.2, 1.0), "Caught by the flood after " + clock(survived) + ".");
+            if (ImGui::Button("Restart"))
+                restart();
+            ImGui::SameLine();
+            if (ImGui::Button(keepRising ? "Stop the water" : "Let it keep rising"))
+                keepRising = !keepRising;
+        }
+        else if (state == FL_SURVIVED)
+        {
+            ImGui::TextColored(color(0.3, 1.0, 0.4, 1.0), "You survived the flood! (" + clock(survived) + ")");
+            if (ImGui::Button("Play again"))
+                restart();
+        }
+        ImGui::Separator();
+        ImGui::SliderFloat("Rise speed (m/s)", riseSpeed, 0.1, 10.0);
+    }
+    ImGui::End();
+}
+`;
+  }
+
   async function convertMap(entries, opts, log) {
     opts = opts || {}; log = log || (() => {});
     const notes = [];
@@ -6164,11 +6349,31 @@
       '    sky_dome {', '        haze_enabled yes', '        sky_gradients_image EarthClearSky2.png', '        atmosphere_depth_image AtmosphereDepth.png', '    }', '',
       '    cloud_system', '    {', '        cloud_layer', '        {', '            height 3000', '            coverage 0.3', '        }', '    }', '}', '',
     ].join('\n') });
+    // ---- water: BeamNG's sea (WaterPlane) is RoR's one water level; the flood game raises it ----
+    const wplane = items.find((o) => o.class === 'WaterPlane' && Array.isArray(o.position) && o.hidden !== true && o.hidden !== 1);
+    let waterLine = wplane ? Number(wplane.position[2]) - pos[2] : null;
+    if (waterLine !== null && !(waterLine > -maxH && waterLine < 2 * maxH)) waterLine = null;
+    const scriptLines = [];
+    if (opts.flood) {
+      let lo = Infinity, hi = -Infinity;
+      for (let k = 0; k < Hf.length; k++) { if (Hf[k] < lo) lo = Hf[k]; if (Hf[k] > hi) hi = Hf[k]; }
+      lo = lo / 65535 * maxH; hi = hi / 65535 * maxH;
+      const fstart = waterLine !== null ? Math.max(waterLine, lo - 1) : lo - 1;
+      // a full map in about 20 minutes
+      const speed = Math.max(0.2, Math.min(5, Math.round((hi - fstart) / 1200 * 10) / 10));
+      waterLine = fstart;
+      files.push({ path: `${base}.as`, data: floodScript({ start: fstart, top: hi, speed, title }) });
+      scriptLines.push('[Scripts]', `${base}.as=`, '');
+      objectReport.flood = `water rises from ${fstart.toFixed(0)} m to ${hi.toFixed(0)} m at ${speed} m/s`;
+      notes.push(`Flood game added: a "Flood escape" window in RoR starts the water rising (${speed} m/s, adjustable) from ${fstart.toFixed(0)} m to the top of the map at ${hi.toFixed(0)} m. RoR's water must be on (Settings, Graphics, Water: Basic).`);
+    }
+    if (waterLine !== null && !opts.flood) notes.push(`Sea level from the map: ${waterLine.toFixed(1)} m.`);
     files.push({ path: `${base}.terrn2`, data: [
-      '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1', `CaelumConfigFile = ${base}.os`,
+      '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, ...(waterLine !== null ? ['Water = 1', `WaterLine = ${waterLine.toFixed(2)}`] : ['Water = 0']), 'AmbientColor = 1, 1, 1', `CaelumConfigFile = ${base}.os`,
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
       'CategoryID = 129', 'Version = 2', `GUID = ${guid}`, '', '[Authors]', `terrain = ${String(info.authors || 'unknown').replace(/[\r\n]+/g, ' ')}`, 'conversion = jbeam2ror', '',
       '[Objects]', `${base}.tobj=`, '',
+      ...scriptLines,
       // every spawn point is a teleport destination (RoR's map can only start you at one)
       ...(spawns.length > 1 ? ['[Teleport]', ...spawns.flatMap((o, k) => { const q = toRoRPos(o.position.map(Number)); return [`Telepoint${k + 1}/Position = ${q[0].toFixed(2)}, ${(q[1] + 1).toFixed(2)}, ${q[2].toFixed(2)}`, `Telepoint${k + 1}/Name = ${String(o.name || `Spawn ${k + 1}`).replace(/^Spawn_/i, '').replace(/[\r\n=]+/g, ' ')}`]; }), ''] : []),
     ].join('\n') });
