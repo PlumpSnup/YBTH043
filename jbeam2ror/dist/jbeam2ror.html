@@ -232,7 +232,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v78';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v79';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5769,6 +5769,18 @@ footer p { margin: 0 0 6px; }
               const l = line.trim(); if (!l) continue;
               try { const o = JSON.parse(l); if (o && typeof o.type === 'string' && Array.isArray(o.pos)) fitems.push(o); } catch (err) { /* skip */ }
             }
+          } else if (/\.cs$/.test(p)) {
+            // older maps: singleton TSForestItemData(name) { shapeFile = "..."; ... };
+            const t = await readText(e);
+            if (!/TSForestItemData/i.test(t)) continue;
+            const re = /(?:singleton|datablock|new)\s+TSForestItemData\s*\(\s*([^)\s]+)\s*\)\s*\{([\s\S]*?)\n\s*\};/gi;
+            let m;
+            while ((m = re.exec(t))) {
+              const get = (k) => { const r = new RegExp(`\\b${k}\\s*=\\s*"([^"]*)"`, 'i').exec(m[2]); return r ? r[1] : undefined; };
+              const v = { name: m[1], shapeFile: get('shapeFile'), collidable: /^(0|false)$/i.test(get('collidable') || '') ? false : undefined };
+              if (!v.shapeFile) continue;
+              for (const n of [m[1], get('internalName')]) if (n && !fdefs.has(n.toLowerCase())) fdefs.set(n.toLowerCase(), v);
+            }
           } else if (/manageditemdata\.json$|forest.*\.json$/.test(p)) {
             let d; try { d = parseJBeam(await readText(e), e.path); } catch (err) { continue; }
             for (const [k, v] of Object.entries(d)) if (isDict(v) && /ForestItemData$/i.test(String(v.class || '')) && typeof v.shapeFile === 'string') fdefs.set(String(v.name || k).toLowerCase(), v);
@@ -5819,7 +5831,8 @@ footer p { margin: 0 0 6px; }
         };
         // the most detailed level of detail with at most maxTris triangles (else the simplest)
         const pickLod = (d, maxTris) => d.levels.find((l) => l.tris <= maxTris) || d.levels[d.levels.length - 1];
-        const isRock = (t, def) => /rock|stone|boulder|cliff/i.test(t + ' ' + def.shapeFile);
+        // plants go to the paged trees; anything else (rocks, picnic tables, props) is placed exactly
+        const isRock = (t, def) => /rock|stone|boulder|cliff/i.test(t) || !/tree|bush|shrub|fern|cact|palm|pine|oak|fir|conifer|juniper|cypress|eucalyptus|tro_|grass|plant|flower|weed|vine|creosote|birch|maple|spruce|willow|hedge|reed/i.test(t + ' ' + def.shapeFile.split('/').pop());
         const groups = new Map(); // tree model -> {cells, smin, smax, collide}
         const rockTiles = new Map();
         let missingForest = 0;
@@ -6046,7 +6059,7 @@ footer p { margin: 0 0 6px; }
       // ---- painted roads (DecalRoad): textured strips laid on the ground, no collision ----
       // Lower renderPriority is drawn on top (lane lines over asphalt): each priority level
       // sits a little higher. Strips are grouped into 256 m tiles so RoR only draws the nearby ones.
-      let decalRoadsMade = 0, decalMissing = 0;
+      let decalRoadsMade = 0, decalMissing = 0, decalOff = 0;
       if (decals.length && opts.decalRoads !== false) {
         // RoR's own ground: each 1 m square is two triangles, the diagonal flipping every other
         // row (Ogre's terrain layout; RoR's solid ground uses the same). Ogre's row index runs
@@ -6162,6 +6175,10 @@ footer p { margin: 0 0 6px; }
               if (over) Y = Math.max(Y, S[i].p[2] - pos[2]);
               row.push({ X, Y: Y + lift, Z, u: j / KF, v: dist / texLen });
             }
+            // BeamNG only paints a road onto surfaces near where it was drawn: stretches far under
+            // the ground (made before the ground was reshaped) or floating over nothing don't show
+            const gz = heightAt(S[i].p[0] - pos[0], W - (S[i].p[1] - pos[1])), dz = S[i].p[2] - pos[2] - gz;
+            row.off = over ? dz < -2 : Math.abs(dz) > 2;
             rows.push(row);
           }
           // Keep only as many rows and columns as the ground needs: the coarse strip as RoR draws
@@ -6213,7 +6230,13 @@ footer p { margin: 0 0 6px; }
           }
           // the strip; vertices are shared between neighbouring pieces in the same tile
           const vcache = new Map();
+          let offRows = 0;
+          for (const R of rows) if (R.off) offRows++;
+          if (offRows === rows.length) { decalOff++; continue; }
           for (const [i, j, k] of segs) {
+            let skip = false;
+            for (let m = i; m <= j && !skip; m++) if (rows[m].off) skip = true;
+            if (skip) continue;
             const A = rows[i], B = rows[j];
             const cx = (A[0].X + A[KF].X) / 2, cz = (A[0].Z + A[KF].Z) / 2;
             const tk = `${Math.floor(cx / TILE)},${Math.floor(cz / TILE)}`;
@@ -6282,6 +6305,7 @@ footer p { margin: 0 0 6px; }
           tobjLines.push(`${tile.ox}, 0, ${tile.oz}, 0, 0, 0, ${id}`);
         }
         objectReport.paintedRoads = decalRoadsMade;
+        if (decalOff) notes.push(`${decalOff} painted road(s) left out: drawn far under the ground (or over nothing), so BeamNG doesn't show them either.`);
         if (decalMissing) notes.push(`${decalMissing} painted road(s) left out: their textures are in BeamNG's own game files, not in the mod.`);
       }
       objectReport.gridEntries = gridEntries;
