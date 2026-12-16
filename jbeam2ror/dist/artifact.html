@@ -225,7 +225,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v80';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v81';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -6352,11 +6352,25 @@ footer p { margin: 0 0 6px; }
       objectReport.placed = placed; objectReport.models = shapes.size; objectReport.collisionTris = nTris;
       if (skipped) notes.push(`${skipped} object(s) left out (no model, invisible without collision).`);
       if (fakeTextures) notes.push(`${fakeTextures} tree/bush material(s) use textures from BeamNG's own game files; given a simple made-up bark or leaf texture instead.`);
-      if (missingMats) notes.push(`${missingMats} object material(s) not in the map (BeamNG's own game files); shown plain grey.`);
+      if (missingMats) notes.push(`${missingMats} object material(s) not in the map (BeamNG's own game files); given a colour guessed from the name.`);
     })();
     files.push({ path: `${base}.tobj`, data: [...tobjLines, ...treeLines].join('\n') + '\n' });
+    // RoR's default sky starts at noon on 1 January: the sun is only ~22 degrees up, and with
+    // shadows on, hills and crater walls shade huge areas. Midsummer noon (sun ~68 degrees up),
+    // a little more ambient light so shade isn't black. The sky's name must equal its file name.
+    files.push({ path: `${base}.os`, data: [
+      `caelum_sky_system ${base}.os`, '{',
+      '    // 21 June 2000, 12:00 UTC', '    julian_day 2451717.0', '    time_scale 1', '',
+      '    point_starfield {', '        magnitude_scale 2.51189', '        mag0_pixel_size 16', '        min_pixel_size 4', '        max_pixel_size 6', '    }', '',
+      '    manage_ambient_light true', '    minimum_ambient_light 0.25 0.25 0.3', '',
+      '    manage_scene_fog yes', '    ground_fog_density_multiplier 0.0015', '    scene_fog_density_multiplier 0.0015', '',
+      '    sun {', '        ambient_multiplier 0.75 0.75 0.75', '        diffuse_multiplier 3 3 2.7', '        specular_multiplier 5 5 5', '        auto_disable_threshold 0.05', '        auto_disable true', '    }', '',
+      '    moon {', '        ambient_multiplier 0.2 0.2 0.2', '        diffuse_multiplier 1 1 .9', '        specular_multiplier 1 1 1', '        auto_disable_threshold 0.05', '        auto_disable true', '    }', '',
+      '    sky_dome {', '        haze_enabled yes', '        sky_gradients_image EarthClearSky2.png', '        atmosphere_depth_image AtmosphereDepth.png', '    }', '',
+      '    cloud_system', '    {', '        cloud_layer', '        {', '            height 3000', '            coverage 0.3', '        }', '    }', '}', '',
+    ].join('\n') });
     files.push({ path: `${base}.terrn2`, data: [
-      '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1',
+      '[General]', `Name = ${title} [j2r ${CONVERTER_VERSION}]`, `GeometryConfig = ${base}.otc`, 'Water = 0', 'AmbientColor = 1, 1, 1', `CaelumConfigFile = ${base}.os`,
       `StartPosition = ${start.map((v) => v.toFixed(2)).join(' ')}`, 'SandStormCubeMap = tracks/skyboxcol', `Gravity = ${num((items.find((o) => o.class === 'LevelInfo') || {}).gravity, -9.81)}`,
       'CategoryID = 129', 'Version = 2', `GUID = ${guid}`, '', '[Authors]', `terrain = ${String(info.authors || 'unknown').replace(/[\r\n]+/g, ' ')}`, 'conversion = jbeam2ror', '',
       '[Objects]', `${base}.tobj=`, '',
