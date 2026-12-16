@@ -232,7 +232,7 @@ footer p { margin: 0 0 6px; }
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v79';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v80';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -4965,6 +4965,34 @@ footer p { margin: 0 0 6px; }
   /** Uncompressed 32-bit DDS (exact values, e.g. for terrain blend maps). */
   // RGBA PNG (zlib stream = 2-byte header + raw deflate + Adler-32)
   // a made-up 256x256 texture: bark streaks, or leafy clumps with see-through gaps (alpha)
+  // a likely colour for a building/prop material from its name (its texture is in BeamNG's own files)
+  function guessSurface(nm, groundType, tags) {
+    const n = nm.toLowerCase(), g = groundType.toLowerCase();
+    if (/glow|light|lamp|emissive|neon/.test(n)) return { col: [1, 0.92, 0.75], glow: true };
+    if (/glass|window_?pane/.test(n)) return { col: [0.45, 0.55, 0.6], glass: true };
+    const table = [
+      [/asphalt|tarmac|road(?!sign|work)/, [0.24, 0.24, 0.25]],
+      [/brick/, [0.56, 0.32, 0.25]],
+      [/roof|shingle|tile/, [0.34, 0.28, 0.26]],
+      [/rust|corrugat|tin\b|tin_|drum/, [0.48, 0.35, 0.25]],
+      [/grass|moss|lawn/, [0.33, 0.43, 0.2]],
+      [/wood|deck|plank|fence|splinter|timber|architrave|crate|pallet/, [0.5, 0.38, 0.26]],
+      [/rock|stone|cliff|boulder|gravel/, [0.52, 0.49, 0.44]],
+      [/curb|sidewalk|concrete|cement|slab|pavement|canal|barrier|wall|drain|bridge|highrise|industrial|construction/, [0.6, 0.59, 0.56]],
+      [/metal|steel|beam|galvan|chainlink|wire|iron|pipe|tank|container|lift|aircraft|plate/, [0.5, 0.52, 0.55]],
+      [/fabric|tarp|canvas|caravan/, [0.55, 0.52, 0.42]],
+      [/door|window/, [0.38, 0.35, 0.32]],
+      [/plastic/, [0.6, 0.6, 0.58]],
+      [/sign/, [0.55, 0.57, 0.55]],
+    ];
+    for (const [re, col] of table) if (re.test(n)) return { col };
+    if (/asphalt/.test(g)) return { col: [0.26, 0.26, 0.27] };
+    if (/metal/.test(g)) return { col: [0.5, 0.52, 0.55] };
+    if (/wood/.test(g)) return { col: [0.5, 0.38, 0.26] };
+    if (/rock|stone|gravel/.test(g)) return { col: [0.52, 0.49, 0.44] };
+    if (/grass|dirt|mud/.test(g) || tags.includes('natural')) return { col: [0.42, 0.4, 0.3] };
+    return { col: [0.52, 0.51, 0.49] };
+  }
   function fakeFoliage(kind) {
     const N = 256, out = new Uint8Array(N * N * 4);
     let seed = 1234567;
@@ -4983,12 +5011,12 @@ footer p { margin: 0 0 6px; }
       }
       return v / w;
     };
-    const pal = { water: [[40, 70, 95], [120, 160, 185]], lava: [[180, 30, 0], [255, 170, 40]], fir: [[28, 52, 30], [62, 92, 48]], tropical: [[40, 80, 32], [110, 150, 60]], bush: [[70, 84, 44], [120, 128, 72]], dry: [[96, 88, 58], [150, 136, 96]], dead: [[70, 56, 40], [120, 100, 74]], bark: [[52, 40, 32], [104, 86, 70]], barkLight: [[90, 80, 66], [150, 138, 118]] }[kind] || [[60, 90, 50], [100, 130, 80]];
-    const leafy = !/^(bark|barkLight|water|lava)$/.test(kind);
+    const pal = { water: [[40, 70, 95], [120, 160, 185]], lava: [[180, 30, 0], [255, 170, 40]], fir: [[28, 52, 30], [62, 92, 48]], tropical: [[40, 80, 32], [110, 150, 60]], bush: [[70, 84, 44], [120, 128, 72]], dry: [[96, 88, 58], [150, 136, 96]], dead: [[70, 56, 40], [120, 100, 74]], bark: [[52, 40, 32], [104, 86, 70]], barkLight: [[90, 80, 66], [150, 138, 118]], grime: [[178, 178, 178], [255, 255, 255]] }[kind] || [[60, 90, 50], [100, 130, 80]];
+    const leafy = !/^(bark|barkLight|water|lava|grime)$/.test(kind);
     for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) {
       const o = (y * N + x) * 4;
-      const t = leafy ? noise(x, y, 1, 1) : noise(x, y, 2, 0.25);
-      const d = leafy ? noise(x + 97, y + 31, 4, 4) : noise(x, y, 8, 0.5);
+      const t = leafy || kind === 'grime' ? noise(x, y, 1, 1) : noise(x, y, 2, 0.25);
+      const d = leafy || kind === 'grime' ? noise(x + 97, y + 31, 4, 4) : noise(x, y, 8, 0.5);
       const f = Math.max(0, Math.min(1, 0.15 + 0.85 * (0.6 * d + 0.4 * t)));
       for (let c = 0; c < 3; c++) out[o + c] = Math.round(pal[0][c] + (pal[1][c] - pal[0][c]) * f);
       out[o + 3] = leafy ? (0.75 * d + 0.25 * t > 0.47 ? 255 : 0) : 255;
@@ -5552,13 +5580,28 @@ footer p { margin: 0 0 6px; }
         // tree and bush materials whose textures are in BeamNG's own files: a made-up bark or
         // leafy texture (leaf cards drawn as flat squares otherwise)
         let fake = null;
-        if (!texEntry && def) {
+        if (!texEntry) {
           const nm = key.toLowerCase();
-          if (alphaTestOf(def) && /lea(f|ves)|foliage|branch|needle|vine|fir|tro_|creosote|shrub|bush|palm|fern|grass/.test(nm)) fake = /dead|dry|branch/.test(nm) && !/green/.test(nm) ? (/creosote|dry/.test(nm) ? 'dry' : 'dead') : /tro_|palm|vine/.test(nm) ? 'tropical' : /creosote|shrub|bush/.test(nm) ? 'bush' : 'fir';
+          const tags = Object.keys(def || {}).filter((k) => /^materialTag\d+$/.test(k)).map((k) => String(def[k]).toLowerCase()).concat(String((def && def.annotation) || '').toLowerCase());
+          const plant = tags.includes('vegetation') || tags.includes('nature') || /lea(f|ves)|foliage|vegetation|undergrowth|branch|needle|vine|fir|pine|spruce|oak|tree|tro_|creosote|shrub|bush|palm|fern|grass|plant/.test(nm);
+          if (alphaTestOf(def) && plant) fake = /dead|dry|branch/.test(nm) && !/green/.test(nm) ? (/creosote|dry/.test(nm) ? 'dry' : 'dead') : /tro_|palm|vine/.test(nm) ? 'tropical' : /creosote|shrub|bush|oak|vegetation|undergrowth|grass|fern|plant/.test(nm) ? 'bush' : 'fir';
           else if (/bark|trunk/.test(nm)) fake = /tro_|palm/.test(nm) ? 'barkLight' : 'bark';
+          else {
+            // buildings, bridges, props whose textures are in BeamNG's own game files: a colour
+            // guessed from the name over a plain grime texture (these were drawn flat light grey,
+            // which looks white in the sun)
+            const sf = guessSurface(nm, String((def && def.groundType) || ''), tags);
+            if (sf.glow) L2.push(`\t\t\temissive ${sf.col.map((v) => v.toFixed(3)).join(' ')}`);
+            const tint = Array.isArray(s0.baseColorFactor) ? s0.baseColorFactor : Array.isArray(s0.diffuseColor) ? s0.diffuseColor : null;
+            col = sf.col.map((v, k) => v * (tint && Number.isFinite(+tint[k]) ? Math.max(0.3, Math.min(1, +tint[k])) : 1));
+            L2[7] = `\t\t\tambient ${col.map((v) => (v * 0.8).toFixed(3)).join(' ')}`;
+            L2[8] = `\t\t\tdiffuse ${col.map((v) => v.toFixed(3)).join(' ')} 1`;
+            if (sf.glass) { L2[8] = `\t\t\tdiffuse ${col.map((v) => v.toFixed(3)).join(' ')} 0.35`; if (!translucent) L2.push('\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off'); }
+            if (!sf.glass && !sf.glow) fake = 'grime';
+          }
         }
-        if (fake) { col = [1, 1, 1]; L2[7] = '\t\t\tambient 1.000 1.000 1.000'; L2[8] = '\t\t\tdiffuse 1.000 1.000 1.000 1'; }
-        if ((def && def.doubleSided) || (fake && fake !== 'bark' && fake !== 'barkLight')) L2.push('\t\t\tcull_hardware none');
+        if (fake && fake !== 'grime') { col = [1, 1, 1]; L2[7] = '\t\t\tambient 1.000 1.000 1.000'; L2[8] = '\t\t\tdiffuse 1.000 1.000 1.000 1'; }
+        if ((def && def.doubleSided) || (fake && fake !== 'bark' && fake !== 'barkLight' && fake !== 'grime')) L2.push('\t\t\tcull_hardware none');
         if (alphaTest) L2.push(`\t\t\talpha_rejection greater ${Math.max(1, Math.min(254, Math.round(num(def.alphaRef, 100) || 100)))}`);
         if (translucent) L2.push('\t\t\tscene_blend alpha_blend', '\t\t\tdepth_write off');
         if (texEntry) {
@@ -5579,7 +5622,7 @@ footer p { margin: 0 0 6px; }
             files.push({ path: tname, data: encodeDDS(fakeFoliage(fake)), binary: true });
             madeTex.set('fake:' + fake, tname);
           }
-          if (!alphaTest && fake !== 'bark' && fake !== 'barkLight') L2.push('\t\t\talpha_rejection greater 128');
+          if (!alphaTest && fake !== 'bark' && fake !== 'barkLight' && fake !== 'grime') L2.push('\t\t\talpha_rejection greater 128');
           L2.push('\t\t\ttexture_unit', '\t\t\t{', `\t\t\t\ttexture ${madeTex.get('fake:' + fake)}`, '\t\t\t}');
           fakeTextures++;
         }
@@ -6046,7 +6089,8 @@ footer p { margin: 0 0 6px; }
           odefs.set(okey, oname);
           const L = [it.visible ? rec.mesh : 'none', sc.map((v) => +v.toFixed(4)).join(', ')];
           // big objects (walls, grandstands, bridges) threw long shadows over the tracks
-          if (rec.size && Math.max(...rec.size.map((v, k) => v * Math.abs(sc[k]))) > 15) L.push('nocast');
+          // and the ground doesn't take object shadows, so the rest only fell in patches on other objects
+          L.push('nocast');
           if (it.collide) L.push('beginmesh', `mesh ${rec.col}`, 'stdfriction concrete', 'endmesh');
           L.push('end', '');
           files.push({ path: `${oname}.odef`, data: L.join('\n') });
