@@ -20,7 +20,7 @@
   const PHYSICS_DT = 0.0005;          // Both BeamNG and RoR step physics at 2000 Hz.
   const FLT_MAX = 3.4028234663852886e38;
   const BIG = 1e9;                    // "Unbreakable" stand-in written to the .truck file.
-  const CONVERTER_VERSION = 'v83';      // shown in the vehicle name so RoR logs say which converter version made it
+  const CONVERTER_VERSION = 'v84';      // shown in the vehicle name so RoR logs say which converter version made it
 
   // Troubleshooting builds: each changes one suspect so a user can find, in the game,
   // which feature makes a vehicle unstable in RoR.
@@ -5218,23 +5218,45 @@ void main()
     game.log("Traffic: " + LS.length() + " lanes, " + WX.length() + " waypoints");
 }
 
+void addVehicle(CacheEntryClass@ e)
+{
+    if (@e == null || e.deleted)
+        return;
+    string ext = lower(e.fext);
+    if (ext != "truck" && ext != "car")
+        return;
+    if (vehFiles.find(e.fname) >= 0)
+        return;
+    vehFiles.insertLast(e.fname);
+    vehNames.insertLast(e.dname != "" ? e.dname : e.fname);
+    string key = "veh_" + e.fname;
+    vehOn.insertLast(store.exists(key) && store.getBool(key));
+}
+
 void loadVehicles()
 {
     vehFiles.resize(0); vehNames.resize(0); vehOn.resize(0);
-    dictionary@ res = modcache.query({ {'filter_type', LOADER_TYPE_ALLBEAM} });
-    if (@res == null)
-        return;
-    array<CacheEntryClass@> entries = cast<array<CacheEntryClass@>>(res['entries']);
-    for (uint i = 0; i < entries.length(); i++)
+    // category 9991 = all (without it RoR's search filters everything out)
+    dictionary@ res = modcache.query({ {'filter_type', LOADER_TYPE_ALLBEAM}, {'filter_category_id', 9991}, {'search_expr', ''} });
+    if (@res != null)
     {
-        string ext = entries[i].fext;
-        if (ext != "truck" && ext != "car")
-            continue;
-        vehFiles.insertLast(entries[i].fname);
-        vehNames.insertLast(entries[i].dname);
-        string key = "veh_" + entries[i].fname;
-        vehOn.insertLast(store.exists(key) && store.getBool(key));
+        array<CacheEntryClass@> entries = cast<array<CacheEntryClass@>>(res['entries']);
+        for (uint i = 0; i < entries.length(); i++)
+            addVehicle(entries[i]);
     }
+    // backup: walk the mod list entry by entry
+    if (vehFiles.length() == 0)
+    {
+        int misses = 0;
+        for (int n = 0; n < 50000 && misses < 2000; n++)
+        {
+            CacheEntryClass@ e = modcache.getEntryByNumber(n);
+            if (@e == null) { misses++; continue; }
+            misses = 0;
+            addVehicle(e);
+        }
+    }
+    game.log("Traffic: " + vehFiles.length() + " installed vehicles found");
 }
 
 void saveVehicles()
@@ -5520,6 +5542,10 @@ void drawWindow()
         ImGui::Separator();
         if (ImGui::CollapsingHeader("Vehicles (" + pickedCount() + " picked)"))
         {
+            if (vehFiles.length() == 0)
+                ImGui::TextColored(color(1.0, 0.5, 0.3, 1.0), "No vehicles found - press Refresh.");
+            else
+                ImGui::TextDisabled("" + vehFiles.length() + " vehicles installed");
             ImGui::InputText("Search", vehFilter);
             ImGui::SameLine();
             if (ImGui::Button("Refresh"))
